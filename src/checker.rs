@@ -10,7 +10,7 @@ use std::collections::{HashMap, HashSet};
 const AMBIENT: &[&str] = &[
     "print", "read", "readInto", "readDialogue", "assert", "typeof", "len", "str", "int",
     "float", "env", "clock", "nav", "ui", "route", "onClick", "onInput", "weak", "channel", "spawn",
-    "parallel", "zapYaml", "val", "thisShell", "math", "json", "exit", "List", "Map", "null", "true",
+    "parallel", "zapYaml", "val", "shell", "math", "json", "exit", "List", "Map", "null", "true",
     "false", "int", "float", "str", "bool", "bytes", "Err", "poison", "any", "args", "Box",
 ];
 
@@ -22,7 +22,7 @@ const BORROW_FNS: &[&str] = &[
 
 /// `ns.fn` pairs whose arguments are only read.
 const BORROW_NS: &[&str] = &[
-    "env.get", "env.set", "nav.go", "thisShell.shellOut",
+    "env.get", "env.set", "nav.go", "shell.run",
 ];
 
 const BORROW_NS_PREFIX: &[&str] = &["print.", "env.", "clock.", "math.", "json.", "args."];
