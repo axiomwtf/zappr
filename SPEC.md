@@ -442,7 +442,7 @@ resolved:                                /// written by zap on first fetch — d
 - **Verify, never hope.** Every build re-hashes the cloned (or cached) source and compares it to `resolved:`. Mismatch is a hard error — principle 8. Upstream rewrites and poisoned caches are detected, not absorbed.
 - **The lock is flat.** Deps bring their own `githubDeps`; zap resolves the full transitive graph and records every package — direct and transitive — in the app's one `Zappr.yaml`. No nested locks, no sidecar lock file. Two deps demanding different commits of the same package is an error you resolve by hand, never a silent diamond. **The lock counts repos, not names:** two dep names resolving to the same repo are the same rule — they must agree on one commit, aliases included.
 - **Unpinned branches float — legibly.** Each build records exactly what it fetched, so upstream drift is a diff of your `Zappr.yaml`, reviewable like code.
-- Source is cloned into a shared cache outside the project (caches are zap's business, not sidecars), keyed by commit.
+- Source is cloned into a shared cache outside the project (caches are zap's business, not sidecars), keyed by commit. Fetching shells out to the system `git` — that is source retrieval, not compilation, linking or verification; zap's own pipeline still never delegates those (§3.2).
 - **A dep is source code, nothing more.** It brings no scripts, no build steps, no toolchain. It cannot execute anything except being compiled.
 - **Deps get no build-time privileges.** A dependency's `cli:` commands never register in your build, and its `val:` entries stay its own — build-time code execution is reserved for the app's own registered commands (§19.2). Dep code running inside your build would be the supply-chain hole; zap does not open it.
 - Zappr runs one tool: zap. No chaining, wrapping or verifying-via external tools.
@@ -537,6 +537,8 @@ main() {
 
 One rule: **mutate an element's property and it updates.** Setting `.text` patches exactly that node in the native renderer. No `getElementById`, no innerHTML, no re-render.
 
+Text elements take `font` (family name, resolved by the platform's font stack — fontconfig on Linux, GDI on Windows) and `fontSize` (pixels). Layout props shared by all elements: `width`, `height`, `padding`, `gap`; paint props: `background`, `color`, `border`, `borderColor`, `radius`.
+
 ### 16.2 Rendering law
 
 - **Always repainting.** The loop renders on every event-loop pass at the display's refresh cadence (a non-blocking pump), so state changes appear at max frame rate. There is no dirty gating and no sleeping.
@@ -603,10 +605,12 @@ zap copyright headers     /// stamp license headers, on explicit intent only
 Artifacts land in `dist/`, named after the project, split by profile:
 
 ```
-dist/debug/<name>          /// zap build        (-O0 -g)
-dist/release/<name>        /// zap build --release  (-O2)
+dist/debug/<name>          /// zap build        (default profile)
+dist/release/<name>        /// zap build --release
 dist/debug/<name>.exe      /// --target=windows
 ```
+
+The profile selects the output directory only — the artifact is the same stamped host binary either way: nothing is compiled at build time, so there is no -O0/-O2 distinction to make.
 
 - **linux / windows:** one static executable per platform. License headers ride inside the binary as a comment section. The native renderer is statically linked Rust: Wayland (wl_shm + xdg-shell, real server-side decorations) on Linux; X11 is not used. Windows uses Win32 GDI. The executable is the zap host binary (the full Rust toolchain runtime) with the project source tree packed into a `ZAPP` footer archive; at startup the host extracts it to a content-keyed cache dir and runs `main` in-process. No external compiler, linker or runtime is involved at build or run time.
 
@@ -627,7 +631,7 @@ zap fmt
 
 - **Headers:** stamps the copyright header (fuzzy-matched LICENSE, §18.4) into files missing them. Idempotent.
 - **Organize:** moves scattered files into proper folders and dissolves banned drawers — proposed names are shown in the prompt and require approval or edits before anything moves; **fmt never invents names on its own** (§3.8: detect or error, never guess). When files move, every affected `use.` path is mechanically rewritten, since the path→name mapping is a pure function.
-- **Split:** giant files (soft threshold ~500 lines) are offered for topic-based splitting — never mechanical line-counting. `main.znz` that grew fat gets dissolved back into topic files.
+- **Split:** giant files (soft threshold ~500 lines) are offered for topic-based splitting — never mechanical line-counting. `main.znz` that grew fat gets dissolved back into topic files. Non-interactive variants exist for scripting: `zap fmt --into <folder>` runs organize only, `zap fmt --split-plan [file]` prints the proposed split without applying, `zap fmt --split` applies the last plan.
 
 ### 18.4 Copyright headers
 
