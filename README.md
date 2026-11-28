@@ -230,7 +230,7 @@ No registry, no lock file. `Zappr.yaml` is the lock — and it locks **content**
 
 ### Call flattening
 
-Because the compiler sees every call with full semantics, in one visibility domain, known calls **flatten**: the compiler emits what the call was going to do, not the call. `thisShell.shellOut("git rev-parse HEAD")` compiles to a direct `git` exec plus stdout capture — the shell-parsing wrapper layer is flattened away at build time. Repetition anywhere the compiler can see it collapses to its direct form; external dependencies flatten identically because they ship as source.
+Because the compiler sees every call with full semantics, in one visibility domain, known calls **flatten**: the compiler emits what the call was going to do, not the call. `shell.run("git rev-parse HEAD")` compiles to a direct `git` exec plus stdout/stderr capture — the shell-parsing wrapper layer is flattened away at build time. Repetition anywhere the compiler can see it collapses to its direct form; external dependencies flatten identically because they ship as source.
 
 ## Zappr.yaml
 

@@ -296,6 +296,7 @@ Flat, verb-first:
 | `args.list()` | raw argv as `List(str)` — program name excluded |
 | `args.opts(defaults?)` | parsed options as a map, overlaid on `defaults` (§9.5) |
 | `args.positional()` | non-option arguments, in order |
+| `shell.run(cmd)` | run `cmd`, returns `(stdout, stderr, exitCode)` — stdout is exact bytes, stderr is text, exit code is an `int` (`-1` if killed by a signal). A nonzero exit is data, not an `Err`; only a failed spawn is `Err` (§20) |
 
 **Interpolation is a string-literal feature, not a print feature.** `{expr}` in *any* string literal interpolates from the enclosing scope, compile-time checked — `label.text = "count is {count}"` (§16.1) is the same machinery as `print.fmt`, which is just the flat verb for printing one.
 
@@ -726,14 +727,15 @@ Because the compiler sees every call with full semantics, in one visibility doma
 | Case | Behavior |
 |------|----------|
 | Pure computation, known args (`math`, string ops, json of literals) | folds to its result during compilation (§7 constant folding) |
-| Known semantics + known args (`thisShell.shellOut`, file IO) | dispatches at run time through the host's direct builtin — the operation itself, wrapper layers removed |
+| Known semantics + known args (`shell.run`, file IO) | dispatches at run time through the host's direct builtin — the operation itself, wrapper layers removed |
 | Dynamic args | same direct builtin path; only the values are unknown until run time |
 
 ```go
-!sha = thisShell.shellOut("git rev-parse HEAD")
+!r = shell.run("git rev-parse HEAD")
+!sha = r.0
 ```
 
-runs as a direct `git` exec plus stdout capture: the host's `shellOut` builtin spawns the program directly. It does **not** go through a `/bin/sh` wrapper that parses the command string first (that fallback exists only for commands with shell metacharacters). That is the whole trick: where a naive toolchain emits call-upon-wrapper-upon-parse, zap performs the work, once, directly.
+runs as a direct `git` exec plus stdout/stderr capture: the host's `shell.run` builtin spawns the program directly and returns `(stdout, stderr, exitCode)`. It does **not** go through a `/bin/sh` wrapper that parses the command string first (that fallback exists only for commands with shell metacharacters). That is the whole trick: where a naive toolchain emits call-upon-wrapper-upon-parse, zap performs the work, once, directly.
 
 The same flattening removes repetition anywhere the compiler can see it: repeated known-shape calls collapse to their direct forms, wrapper layers around wrapper layers disappear, and external dependencies flatten identically — they ship as source, so their semantics are as visible as std's.
 

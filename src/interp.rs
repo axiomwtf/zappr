@@ -1659,7 +1659,7 @@ impl Vm {
         }
         // builtins / ambient namespaces
         match name {
-            "print" | "read" | "readInto" | "readDialogue" | "assert" | "typeof" | "len" | "str" | "int" | "float" | "env" | "clock" | "nav" | "ui" | "route" | "onClick" | "onInput" | "weak" | "channel" | "spawn" | "parallel" | "thisShell" | "math" | "json" | "exit" => {
+            "print" | "read" | "readInto" | "readDialogue" | "assert" | "typeof" | "len" | "str" | "int" | "float" | "env" | "clock" | "nav" | "ui" | "route" | "onClick" | "onInput" | "weak" | "channel" | "spawn" | "parallel" | "shell" | "math" | "json" | "exit" => {
                 return Ok(Value::Func(Arc::new(FuncVal {
                     name: name.to_string(),
                     params: vec![],
@@ -3047,13 +3047,17 @@ impl Vm {
                 self.nav_dispatch(&url)?;
                 Ok(Some(Value::Nothing))
             }
-            "thisShell.shellOut" => {
+            "shell.run" => {
                 let cmd = args.first().map(|v| v.display()).unwrap_or_default();
                 match run_shell(&cmd) {
-                    Ok(out) => Ok(Some(Value::str(out))),
+                    Ok(o) => Ok(Some(Value::Tuple(Arc::new(Mutex::new(vec![
+                        Value::str(o.stdout),
+                        Value::str(o.stderr),
+                        Value::Int(o.code as i128),
+                    ]))))),
                     Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
                         msg: e,
-                        origin: "thisShell.shellOut".into(),
+                        origin: "shell.run".into(),
                     })))),
                 }
             }
@@ -3441,7 +3445,7 @@ fn fuse_name(parts: &[String]) -> String {    let mut out = String::new();
     out
 }
 
-fn run_shell(cmd: &str) -> Result<String, String> {
+fn run_shell(cmd: &str) -> Result<ShellOut, String> {
     // call flattening (§20): simple commands exec directly, no /bin/sh
     const META: &[char] = &[
         '|', '&', ';', '<', '>', '`', '$', '(', ')', '{', '}', '*', '?', '[', ']', '\'', '"',
@@ -3464,16 +3468,20 @@ fn run_shell(cmd: &str) -> Result<String, String> {
     };
     let out = command
         .output()
-        .map_err(|e| format!("shellOut failed: {e}"))?;
-    if out.status.success() {
-        Ok(String::from_utf8_lossy(&out.stdout).trim_end().to_string())
-    } else {
-        Err(format!(
-            "shellOut `{cmd}` exited {}: {}",
-            out.status,
-            String::from_utf8_lossy(&out.stderr).trim()
-        ))
-    }
+        .map_err(|e| format!("shell.run failed: {e}"))?;
+    Ok(ShellOut {
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        code: out.status.code().unwrap_or(-1),
+    })
+}
+
+/// `shell.run` result: exact stdout bytes, stderr text, exit code.
+/// Nonzero exits are data, not errors — only a failed spawn is Err.
+struct ShellOut {
+    stdout: String,
+    stderr: String,
+    code: i32,
 }
 
 fn now_iso() -> String {
