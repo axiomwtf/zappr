@@ -685,12 +685,12 @@ pub fn raster_dots(
     /// mask pixels per dot cell — the site's 140px sample ≈ 12/cell,
     /// 8 keeps curves honest without burning wasm cycles
     const SS: usize = 8;
-    /// dot diameter as a fraction of the cell pitch. The site strokes
-    /// .86, but at UI sizes (≤56px) that leaves sub-pixel gaps and the
-    /// dots fuse into solid bars — letters with close parallel strokes
-    /// (m, w, ll, ft) fill in and read as blobs. 0.66 keeps every dot
-    /// a distinct circle at any size.
-    const DOT_F: f32 = 0.33;
+    /// dot diameter as a fraction of the cell pitch (radius = half).
+    /// The site's stroke is .86 of pitch; our grids verify cell-for-cell
+    /// against freetype, so the letterforms are right — the dots just
+    /// need enough ink to read at UI sizes. 0.40 radius = 0.80 pitch
+    /// diameter: bold like the site, still a visible gap between dots.
+    const DOT_F: f32 = 0.40;
 
     let scale = px as f32 / font.upem();
     let upem = font.upem();
@@ -748,7 +748,10 @@ pub fn raster_dots(
             *v = 0;
         }
         raster_edges(&mut mask, mw, mh, &edges, 0xffffff);
-        let r = DOT_F * cell_px;
+        // floor keeps dots visible when the cell pitch drops under ~1px
+        // (nav/button sizes): below that a "dot" is a faint sub-pixel
+        // smudge, not a circle
+        let r = (DOT_F * cell_px).max(0.45);
         for row in 0..ROWS {
             for col in 0..COLS {
                 let mut sum = 0u32;
