@@ -88,6 +88,7 @@ pub struct Wl {
     i_shm_pool: *const WlInterface,
     i_buffer: *const WlInterface,
     i_pointer: *const WlInterface,
+    i_keyboard: *const WlInterface,
     i_seat: *const WlInterface,
     i_callback: *const WlInterface,
 }
@@ -123,6 +124,7 @@ unsafe fn wl_load() -> Result<Wl, String> {
             i_shm_pool: iface(lib, "wl_shm_pool_interface")?,
             i_buffer: iface(lib, "wl_buffer_interface")?,
             i_pointer: iface(lib, "wl_pointer_interface")?,
+            i_keyboard: iface(lib, "wl_keyboard_interface")?,
             i_seat: iface(lib, "wl_seat_interface")?,
             i_callback: iface(lib, "wl_callback_interface")?,
         }
@@ -255,6 +257,15 @@ struct PointerListener {
 }
 
 #[repr(C)]
+struct KeyboardListener {
+    enter: unsafe extern "C" fn(*mut c_void, WlProxy, u32, WlProxy, *mut c_void),
+    leave: unsafe extern "C" fn(*mut c_void, WlProxy, u32, WlProxy),
+    key: unsafe extern "C" fn(*mut c_void, WlProxy, u32, u32, u32, u32),
+    modifiers: unsafe extern "C" fn(*mut c_void, WlProxy, u32, u32, u32, u32, u32),
+    _pad: [usize; 8],
+}
+
+#[repr(C)]
 struct WmBaseListener {
     ping: unsafe extern "C" fn(*mut c_void, WlProxy, u32),
     _pad: [usize; 4],
@@ -297,6 +308,7 @@ pub struct WConn {
     pub shm: WlProxy,
     pub seat: WlProxy,
     pub pointer: WlProxy,
+    pub keyboard: WlProxy,
     pub wm_base: WlProxy,
     pub xdg_surface: WlProxy,
     pub xdg_toplevel: WlProxy,
@@ -321,6 +333,12 @@ pub struct WConn {
     pub have_serial: bool,
     pub click: Option<(i32, i32, bool)>, // x, y, pressed
     pub had_press: bool,
+    /// element receiving text input (set by clicking an input)
+    pub focus: Option<*mut ZUiC>,
+    /// pending text edits: (element, text); "\x08" is backspace
+    pub keys: Vec<(*mut ZUiC, String)>,
+    /// shift modifier state from wl_keyboard.modifiers
+    pub shift: bool,
     /// per-slot: compositor released the buffer back to us
     buf_free: [bool; 2],
     /// efficientRedraw (§16.2): diff frames, upload/damage only changes
@@ -363,20 +381,29 @@ unsafe extern "C" fn reg_global(data: *mut c_void, _reg: WlProxy, name: u32, ifa
 unsafe extern "C" fn reg_global_remove(_d: *mut c_void, _r: WlProxy, _n: u32) {}
 
 unsafe extern "C" fn seat_caps(_d: *mut c_void, _s: WlProxy, caps: u32) {
-    // WL_SEAT_CAPABILITY_POINTER = 1
-    if caps & 1 != 0 {
-        let c = unsafe { &mut *(_d as *mut WConn) };
-        if c.pointer.is_null() {
-            c.pointer = unsafe { (c.f.marshal_ctor)(c.seat, 0, c.f.i_pointer, 1, c.f.i_pointer as *const c_void) };
-            let l = Box::new(PointerListener {
-                enter: ptr_enter, leave: ptr_leave, motion: ptr_motion,
-                button: ptr_button, axis: ptr_axis, _pad: [0; 8],
-            });
-            unsafe {
-                (c.f.add_listener)(c.pointer, &*l as *const PointerListener as *const c_void, c as *mut WConn as *mut c_void);
-            }
-            std::mem::forget(l);
+    // WL_SEAT_CAPABILITY_POINTER = 1, KEYBOARD = 2
+    let c = unsafe { &mut *(_d as *mut WConn) };
+    if caps & 1 != 0 && c.pointer.is_null() {
+        c.pointer = unsafe { (c.f.marshal_ctor)(c.seat, 0, c.f.i_pointer, 1, c.f.i_pointer as *const c_void) };
+        let l = Box::new(PointerListener {
+            enter: ptr_enter, leave: ptr_leave, motion: ptr_motion,
+            button: ptr_button, axis: ptr_axis, _pad: [0; 8],
+        });
+        unsafe {
+            (c.f.add_listener)(c.pointer, &*l as *const PointerListener as *const c_void, c as *mut WConn as *mut c_void);
         }
+        std::mem::forget(l);
+    }
+    if caps & 2 != 0 && c.keyboard.is_null() {
+        c.keyboard = unsafe { (c.f.marshal_ctor)(c.seat, 1, c.f.i_keyboard, 1, c.f.i_keyboard as *const c_void) };
+        let l = Box::new(KeyboardListener {
+            enter: kb_enter, leave: kb_leave, key: kb_key, modifiers: kb_mods,
+            _pad: [0; 8],
+        });
+        unsafe {
+            (c.f.add_listener)(c.keyboard, &*l as *const KeyboardListener as *const c_void, c as *mut WConn as *mut c_void);
+        }
+        std::mem::forget(l);
     }
 }
 unsafe extern "C" fn seat_name(_d: *mut c_void, _s: WlProxy, _n: *const c_char) {}
@@ -415,6 +442,59 @@ unsafe extern "C" fn ptr_button(d: *mut c_void, _p: WlProxy, _serial: u32, _t: u
     }
 }
 unsafe extern "C" fn ptr_axis(_d: *mut c_void, _p: WlProxy, _t: u32, _a: u32, _v: i32) {}
+
+/* ---- keyboard → text (US layout; evdev keycodes) ---- */
+
+unsafe extern "C" fn kb_enter(_d: *mut c_void, _k: WlProxy, _s: u32, _sf: WlProxy, _keys: *mut c_void) {}
+unsafe extern "C" fn kb_leave(_d: *mut c_void, _k: WlProxy, _s: u32, _sf: WlProxy) {}
+unsafe extern "C" fn kb_mods(d: *mut c_void, _k: WlProxy, _s: u32, depressed: u32, _l: u32, _lk: u32, _g: u32) {
+    let c = unsafe { &mut *(d as *mut WConn) };
+    c.shift = depressed & 1 != 0; // XKB_MOD_SHIFT_MASK
+}
+unsafe extern "C" fn kb_key(d: *mut c_void, _k: WlProxy, _serial: u32, _time: u32, key: u32, state: u32) {
+    // WL_KEYBOARD_KEY_STATE_RELEASED = 0; only presses edit text
+    if state != 1 {
+        return;
+    }
+    let c = unsafe { &mut *(d as *mut WConn) };
+    let Some(el) = c.focus else { return };
+    match key {
+        14 => c.keys.push((el, "\u{8}".into())), // KEY_BACKSPACE
+        _ => {
+            if let Some(ch) = kbd_char(key, c.shift) {
+                c.keys.push((el, ch.to_string()));
+            }
+        }
+    }
+}
+
+/// evdev keycode → char, US layout. Only the text-producing keys.
+fn kbd_char(code: u32, shift: bool) -> Option<char> {
+    let c = match code {
+        2 => '1', 3 => '2', 4 => '3', 5 => '4', 6 => '5', 7 => '6', 8 => '7',
+        9 => '8', 10 => '9', 11 => '0', 12 => '-', 13 => '=',
+        16 => 'q', 17 => 'w', 18 => 'e', 19 => 'r', 20 => 't', 21 => 'y',
+        22 => 'u', 23 => 'i', 24 => 'o', 25 => 'p', 26 => '[', 27 => ']',
+        30 => 'a', 31 => 's', 32 => 'd', 33 => 'f', 34 => 'g', 35 => 'h',
+        36 => 'j', 37 => 'k', 38 => 'l', 39 => ';', 40 => '\'', 41 => '`',
+        43 => '\\',
+        44 => 'z', 45 => 'x', 46 => 'c', 47 => 'v', 48 => 'b', 49 => 'n',
+        50 => 'm', 51 => ',', 52 => '.', 53 => '/',
+        57 => ' ',
+        _ => return None,
+    };
+    if !shift {
+        return Some(c);
+    }
+    Some(match c {
+        '1' => '!', '2' => '@', '3' => '#', '4' => '$', '5' => '%',
+        '6' => '^', '7' => '&', '8' => '*', '9' => '(', '0' => ')',
+        '-' => '_', '=' => '+', '[' => '{', ']' => '}', ';' => ':',
+        '\'' => '"', '`' => '~', '\\' => '|', ',' => '<', '.' => '>',
+        '/' => '?',
+        _ => c.to_ascii_uppercase(),
+    })
+}
 
 unsafe extern "C" fn wm_ping(d: *mut c_void, _w: WlProxy, serial: u32) {
     let c = unsafe { &mut *(d as *mut WConn) };
@@ -647,7 +727,7 @@ pub fn open(win: &ZUiC, efficient: bool) -> Result<Option<(Box<WConn>, Gui)>, St
     let mut c = Box::new(WConn {
         f, dpy,
         registry: ptr::null_mut(), compositor: ptr::null_mut(), shm: ptr::null_mut(),
-        seat: ptr::null_mut(), pointer: ptr::null_mut(), wm_base: ptr::null_mut(),
+        seat: ptr::null_mut(), pointer: ptr::null_mut(), keyboard: ptr::null_mut(), wm_base: ptr::null_mut(),
         xdg_surface: ptr::null_mut(), xdg_toplevel: ptr::null_mut(), surface: ptr::null_mut(),
         pool: ptr::null_mut(), buffers: [ptr::null_mut(); 2],
         shm_data: ptr::null_mut(), shm_len: 0, buf_w: 0, buf_h: 0, cur: 0,
@@ -655,6 +735,7 @@ pub fn open(win: &ZUiC, efficient: bool) -> Result<Option<(Box<WConn>, Gui)>, St
         closed: false, configure_w: 0, configure_h: 0, have_configure: false, configured: false,
         pending_serial: 0, have_serial: false,
         click: None, had_press: false, buf_free: [true, true],
+        focus: None, keys: Vec::new(), shift: false,
         efficient, slot_img: [Vec::new(), Vec::new()], last_slot: usize::MAX,
         frame_cb: ptr::null_mut(), frame_done: false,
         cur_sfc: [ptr::null_mut(); 2], cursor_img: [None, None],
@@ -952,7 +1033,11 @@ fn efficient_upload(c: &mut WConn, g: &mut Gui, slot: usize, off: usize, w: usiz
     }
 }
 
-pub enum PumpResult { Events(Option<*mut ZUiC>), Close }
+pub enum PumpResult {
+    /// click target + pending text edits (element, text)
+    Events(Option<*mut ZUiC>, Vec<(*mut ZUiC, String)>),
+    Close,
+}
 
 /// non-blocking event drain: dispatch everything already queued, then
 /// poll the display fd once (0 timeout) and read whatever arrived.
@@ -1018,9 +1103,18 @@ pub fn events(c: &mut WConn, g: &mut Gui) -> PumpResult {
                     break;
                 }
             }
+            // clicking an input focuses it for text edits; anything
+            // else (or empty space) drops focus
+            c.focus = clicked.and_then(|el| {
+                if unsafe { super::kind_of(&*el) } == "input" {
+                    Some(el)
+                } else {
+                    None
+                }
+            });
         }
     }
-    PumpResult::Events(clicked)
+    PumpResult::Events(clicked, std::mem::take(&mut c.keys))
 }
 
 /// frameRate auto (§16.2): block until the last commit's frame callback

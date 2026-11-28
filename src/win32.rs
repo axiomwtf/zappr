@@ -143,6 +143,7 @@ const WM_MOUSEMOVE: u32 = 0x0200;
 const WM_LBUTTONDOWN: u32 = 0x0201;
 const WM_LBUTTONUP: u32 = 0x0202;
 const WM_MOUSEACTIVATE: u32 = 0x0021;
+const WM_CHAR: u32 = 0x0102;
 const SRCCOPY: u32 = 0x00CC_0020;
 const BI_RGB: u32 = 0;
 const DIB_RGB_COLORS: u32 = 0;
@@ -182,6 +183,10 @@ pub struct WinConn {
     pub mouse_down: bool,
     pub had_press: bool,
     pub click: Option<(i32, i32, bool)>,
+    /// element receiving text input (set by clicking an input)
+    pub focus: Option<*mut ZUiC>,
+    /// pending text edits: (element, text); "\x08" is backspace
+    pub keys: Vec<(*mut ZUiC, String)>,
     pub closed: bool,
     pub pending_size: Option<(i32, i32)>,
     /// efficientRedraw: last presented frame for damage diffs
@@ -246,6 +251,22 @@ unsafe extern "system" fn wp(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lres
                 if c.had_press {
                     c.had_press = false;
                     c.click = Some((c.mouse.0, c.mouse.1, true));
+                }
+                0
+            }
+            WM_CHAR => {
+                // text input for the focused element; 8 = backspace,
+                // 9/13 = tab/enter (not text, ignored for now)
+                if let Some(el) = c.focus {
+                    match w {
+                        8 => c.keys.push((el, "\u{8}".into())),
+                        9 | 13 => {}
+                        _ => {
+                            if let Some(ch) = char::from_u32(w as u32) {
+                                c.keys.push((el, ch.to_string()));
+                            }
+                        }
+                    }
                 }
                 0
             }
@@ -355,7 +376,11 @@ impl TextOut for GdiText<'_> {
 
 /* ---------- backend interface (mirrors wayland.rs) ---------- */
 
-pub enum PumpResult { Events(Option<*mut ZUiC>), Close }
+pub enum PumpResult {
+    /// click target + pending text edits (element, text)
+    Events(Option<*mut ZUiC>, Vec<(*mut ZUiC, String)>),
+    Close,
+}
 
 pub fn open(win: &ZUiC, efficient: bool) -> Result<Option<(Box<WinConn>, Gui)>, String> {
     unsafe {
@@ -398,7 +423,7 @@ pub fn open(win: &ZUiC, efficient: bool) -> Result<Option<(Box<WinConn>, Gui)>, 
             bits: ptr::null_mut(), w, h, stride: 0,
             fonts: RefCell::new(Vec::new()),
             mouse: (-1, -1), mouse_down: false, had_press: false,
-            click: None, closed: false, pending_size: None,
+            click: None, focus: None, keys: Vec::new(), closed: false, pending_size: None,
             efficient, prev: Vec::new(),
             root: win as *const ZUiC as *mut ZUiC,
         });
@@ -509,9 +534,18 @@ pub fn events(c: &mut WinConn, g: &mut Gui) -> PumpResult {
                         break;
                     }
                 }
-                return PumpResult::Events(clicked);
+                // clicking an input focuses it for text edits; anything
+                // else (or empty space) drops focus
+                c.focus = clicked.and_then(|el| {
+                    if super::kind_of(&*el) == "input" {
+                        Some(el)
+                    } else {
+                        None
+                    }
+                });
+                return PumpResult::Events(clicked, std::mem::take(&mut c.keys));
             }
         }
-        PumpResult::Events(None)
+        PumpResult::Events(None, std::mem::take(&mut c.keys))
     }
 }

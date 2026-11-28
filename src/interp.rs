@@ -1659,7 +1659,7 @@ impl Vm {
         }
         // builtins / ambient namespaces
         match name {
-            "print" | "read" | "readInto" | "readDialogue" | "assert" | "typeof" | "len" | "str" | "int" | "float" | "env" | "clock" | "nav" | "ui" | "route" | "onClick" | "weak" | "channel" | "spawn" | "parallel" | "thisShell" | "math" | "json" | "exit" => {
+            "print" | "read" | "readInto" | "readDialogue" | "assert" | "typeof" | "len" | "str" | "int" | "float" | "env" | "clock" | "nav" | "ui" | "route" | "onClick" | "onInput" | "weak" | "channel" | "spawn" | "parallel" | "thisShell" | "math" | "json" | "exit" => {
                 return Ok(Value::Func(Arc::new(FuncVal {
                     name: name.to_string(),
                     params: vec![],
@@ -1682,37 +1682,43 @@ impl Vm {
             msg: format!("unknown name `{name}`"),
             line: self.cur_line,
         })?;
-        // autoNull (§7.5): optionality is inferred, padding is automatic,
-        // access auto-unwraps — a stored (T, null) pad reads as T, an
-        // absent value read surfaces as wrongReturnType at first use. The
-        // explicit pad form is unchanged when autoNull is off.
+        Ok(self.pad_read(v, name))
+    }
+
+    /// Reading storage yields values (§15, §7.5): a weak becomes the
+    /// `(T, null)` pad: live referent in slot 0, expired reads as the
+    /// null side, then autoNull unwraps pads and surfaces absent
+    /// values as wrongReturnType at first use. The explicit pad form
+    /// is unchanged when autoNull is off.
+    fn pad_read(&self, v: Value, ctx: &str) -> Value {
+        let v = weak_read(v);
         if self.prog.auto_null {
             if let Value::Tuple(t) = &v {
-                let is_pad = t.lock().unwrap().len() == 2
-                    && matches!(t.lock().unwrap()[1], Value::Nothing);
-                if is_pad {
-                    let slot0 = t.lock().unwrap()[0].clone();
+                let g = t.lock().unwrap();
+                if g.len() == 2 && matches!(g[1], Value::Nothing) {
+                    let slot0 = g[0].clone();
+                    drop(g);
                     if matches!(slot0, Value::Nothing) {
-                        return Ok(Value::Poison {
+                        return Value::Poison {
                             kind: PoisonKind::WrongReturnType,
-                            origin: format!("optional access to `{name}`"),
+                            origin: format!("optional access to `{ctx}`"),
                             expected: "a value".into(),
                             actual: "null".into(),
-                        });
+                        };
                     }
-                    return Ok(slot0);
+                    return slot0;
                 }
             }
             if matches!(v, Value::Nothing) {
-                return Ok(Value::Poison {
+                return Value::Poison {
                     kind: PoisonKind::WrongReturnType,
-                    origin: format!("optional access to `{name}`"),
+                    origin: format!("optional access to `{ctx}`"),
                     expected: "a value".into(),
                     actual: "null".into(),
-                });
+                };
             }
         }
-        Ok(v)
+        v
     }
 
     fn eval_str(&mut self, parts: &[StrPart]) -> Result<Value, RuntimeError> {
@@ -1739,6 +1745,16 @@ impl Vm {
     }
 
     fn field_get(&mut self, obj: &Value, name: &str) -> Result<Value, RuntimeError> {
+        // §15: a weak read through a field yields the same (T, null) pad;
+        // `.0`/`.1` then reach the pad slots directly.
+        if matches!(obj, Value::Weak(_)) {
+            return self.field_get(&weak_read(obj.clone()), name);
+        }
+        let v = self.field_get_raw(obj, name)?;
+        Ok(self.pad_read(v, &format!(".{name}")))
+    }
+
+    fn field_get_raw(&mut self, obj: &Value, name: &str) -> Result<Value, RuntimeError> {
         let _p = self
             .enter_val(obj, false, &format!("read `.{name}`"))
             .map_err(|m| RuntimeError { msg: m, line: self.cur_line })?;
@@ -2481,6 +2497,26 @@ impl Vm {
     }
 
     fn method_call(&mut self, obj: &Value, name: &str, args: Vec<Value>) -> Result<Value, RuntimeError> {
+        // §15: a weak receiver dereferences to its referent; methods
+        // can't run on the pad form; an expired weak fails loudly.
+        // Results that are weaks read as the (T, null) pad.
+        let obj = match obj {
+            Value::Weak(w) => match w.upgrade() {
+                Some(inner) => inner,
+                None => {
+                    return Err(RuntimeError {
+                        msg: "weak reference expired".into(),
+                        line: self.cur_line,
+                    })
+                }
+            },
+            other => other.clone(),
+        };
+        let v = self.method_call_raw(&obj, name, args)?;
+        Ok(weak_read(v))
+    }
+
+    fn method_call_raw(&mut self, obj: &Value, name: &str, args: Vec<Value>) -> Result<Value, RuntimeError> {
         // `.fnType(T)` works on ANY value — it is a boundary tool (§8.1)
         if name == "fnType" {
             return self.fn_type_check(obj, args);
@@ -2490,8 +2526,8 @@ impl Vm {
         // callback on the same cell fails as exclusiveAccess.
         let write = matches!(
             (obj, name),
-            (Value::List(_), "push" | "pop" | "reverse")
-                | (Value::Map(_), "set")
+            (Value::List(_), "push" | "pop" | "reverse" | "insert" | "remove" | "clear")
+                | (Value::Map(_), "set" | "remove")
                 | (Value::Channel(_), "send" | "close")
         );
         let _p = self
@@ -2524,6 +2560,35 @@ impl Vm {
             }
             (Value::List(l), "reverse") => {
                 l.lock().unwrap().reverse();
+                Ok(Value::Nothing)
+            }
+            (Value::List(l), "insert") => {
+                let i = args
+                    .first()
+                    .map(|v| crate::value::as_num(v).map(|n| n.as_f64() as i64).unwrap_or(0))
+                    .unwrap_or(0);
+                if let Some(v) = args.get(1) {
+                    self.escape_value(v);
+                    let mut g = l.lock().unwrap();
+                    let i = i.clamp(0, g.len() as i64) as usize;
+                    g.insert(i, v.clone());
+                }
+                Ok(Value::Nothing)
+            }
+            (Value::List(l), "remove") => {
+                let i = args
+                    .first()
+                    .map(|v| crate::value::as_num(v).map(|n| n.as_f64() as i64).unwrap_or(0))
+                    .unwrap_or(0);
+                let mut g = l.lock().unwrap();
+                if i >= 0 && (i as usize) < g.len() {
+                    Ok(g.remove(i as usize))
+                } else {
+                    Ok(Value::Nothing)
+                }
+            }
+            (Value::List(l), "clear") => {
+                l.lock().unwrap().clear();
                 Ok(Value::Nothing)
             }
             (Value::List(l), "map") | (Value::Tuple(l), "map") => {
@@ -2583,6 +2648,14 @@ impl Vm {
             (Value::Map(m), "values") => {
                 Ok(Value::List(Arc::new(Mutex::new(m.lock().unwrap().iter().map(|(_, v)| v.clone()).collect()))))
             }
+            (Value::Map(m), "remove") => {
+                let k = args.first().cloned().unwrap_or(Value::Nothing);
+                let mut mm = m.lock().unwrap();
+                match mm.iter().position(|(mk, _)| values_equal(mk, &k)) {
+                    Some(pos) => Ok(mm.remove(pos).1),
+                    None => Ok(Value::Nothing),
+                }
+            }
             (Value::Str(s), "len") => Ok(Value::Int(s.lock().unwrap().chars().count() as i128)),
             // s.slice(start, len) — zero-copy borrowed &str (§7.2)
             (Value::Str(s), "slice") => {
@@ -2623,6 +2696,35 @@ impl Vm {
                     obj.as_str_view().split(&sep).map(|p| Value::str(p)).collect();
                 Ok(Value::List(Arc::new(Mutex::new(parts))))
             }
+            (Value::StrSlice { .. }, "startsWith") => {
+                let p = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Bool(obj.as_str_view().starts_with(&p)))
+            }
+            (Value::StrSlice { .. }, "endsWith") => {
+                let p = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Bool(obj.as_str_view().ends_with(&p)))
+            }
+            (Value::StrSlice { .. }, "indexOf") => {
+                let p = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Int(
+                    obj.as_str_view().find(&p).map(|i| i as i128).unwrap_or(-1),
+                ))
+            }
+            (Value::StrSlice { .. }, "replace") => {
+                let from = args.first().map(|v| v.display()).unwrap_or_default();
+                let to = args.get(1).map(|v| v.display()).unwrap_or_default();
+                Ok(Value::str(obj.as_str_view().replace(&from, &to)))
+            }
+            (Value::StrSlice { .. }, "at") => {
+                let i = args
+                    .first()
+                    .map(|v| crate::value::as_num(v).map(|n| n.as_f64() as i64).unwrap_or(0))
+                    .unwrap_or(0);
+                match obj.as_str_view().chars().nth(i.max(0) as usize) {
+                    Some(c) => Ok(Value::str(c.to_string())),
+                    None => Ok(Value::Nothing),
+                }
+            }
             (Value::StrSlice { .. }, _) => Err(RuntimeError {
                 msg: format!("cannot mutate a borrowed &str — `{name}` writes; slice reads only (§7.2)"),
                 line: self.cur_line,
@@ -2640,6 +2742,35 @@ impl Vm {
                 let sep = args.first().map(|v| v.display()).unwrap_or_else(|| ",".into());
                 let parts: Vec<Value> = s.lock().unwrap().split(&sep).map(|p| Value::str(p)).collect();
                 Ok(Value::List(Arc::new(Mutex::new(parts))))
+            }
+            (Value::Str(s), "startsWith") => {
+                let p = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Bool(s.lock().unwrap().starts_with(&p)))
+            }
+            (Value::Str(s), "endsWith") => {
+                let p = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Bool(s.lock().unwrap().ends_with(&p)))
+            }
+            (Value::Str(s), "indexOf") => {
+                let p = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Int(
+                    s.lock().unwrap().find(&p).map(|i| i as i128).unwrap_or(-1),
+                ))
+            }
+            (Value::Str(s), "replace") => {
+                let from = args.first().map(|v| v.display()).unwrap_or_default();
+                let to = args.get(1).map(|v| v.display()).unwrap_or_default();
+                Ok(Value::str(s.lock().unwrap().replace(&from, &to)))
+            }
+            (Value::Str(s), "at") => {
+                let i = args
+                    .first()
+                    .map(|v| crate::value::as_num(v).map(|n| n.as_f64() as i64).unwrap_or(0))
+                    .unwrap_or(0);
+                match s.lock().unwrap().chars().nth(i.max(0) as usize) {
+                    Some(c) => Ok(Value::str(c.to_string())),
+                    None => Ok(Value::Nothing),
+                }
             }
             (Value::Channel(ch), "send") => {
                 if let Some(v) = args.first() {
@@ -2698,7 +2829,7 @@ impl Vm {
         let _ = ns;
         match name {
             "read" | "readInto" | "readDialogue" | "assert" | "typeof" | "len" | "str"
-            | "int" | "float" | "weak" | "channel" | "exit" | "route" | "onClick" | "Err" => {
+            | "int" | "float" | "weak" | "channel" | "exit" | "route" | "onClick" | "onInput" | "Err" => {
                 Ok(Some(self.builtin_dispatch(name, args.to_vec())?))
             }
             _ => Ok(None),
@@ -2949,14 +3080,6 @@ impl Vm {
                 let v = args.first().cloned().unwrap_or(Value::Nothing);
                 Ok(Some(Value::str(json_stringify(&v))))
             }
-            "exit" => {
-                let code = args.first().map(|v| match v {
-                    Value::Int(i) => *i as i32,
-                    Value::BigInt(b) => b.to_i128().unwrap_or(1) as i32,
-                    _ => 0,
-                }).unwrap_or(0);
-                std::process::exit(code);
-            }
             _ => Ok(None),
         }
     }
@@ -3084,10 +3207,46 @@ impl Vm {
                 });
                 Ok(Value::Nothing)
             }
+            "onInput" => {
+                // onInput(inp) { ... }: args are [element, lambda].
+                // Fires after each edit with the input's new value (§16.1).
+                for a in &args {
+                    self.escape_value(a);
+                }
+                let handler = args.iter().rev().find_map(|v| match v {
+                    Value::Func(f) => Some(f.clone()),
+                    _ => None,
+                });
+                let el = args.iter().find_map(|v| match v {
+                    Value::Ui(e) => Some(e.clone()),
+                    _ => None,
+                });
+                let _p = match args.iter().find(|v| matches!(v, Value::Ui(_))) {
+                    Some(ev) => Some(
+                        self.enter_val(ev, true, "onInput handler store")
+                            .map_err(|m| RuntimeError { msg: m, line: self.cur_line })?,
+                    ),
+                    None => None,
+                };
+                if let (Some(e), Some(f)) = (el, handler) {
+                    let mut b = e.lock().unwrap();
+                    b.handlers.push(("input".to_string(), f));
+                    b.dirty = true;
+                }
+                Ok(Value::Nothing)
+            }
             "spawn" => Err(RuntimeError {
                 msg: "`spawn` is a statement — write `spawn f(args)` on its own line (§14)".into(),
                 line: self.cur_line,
             }),
+            "exit" => {
+                let code = args.first().map(|v| match v {
+                    Value::Int(i) => *i as i32,
+                    Value::BigInt(b) => b.to_i128().unwrap_or(1) as i32,
+                    _ => 0,
+                }).unwrap_or(0);
+                std::process::exit(code);
+            }
             _ => Err(RuntimeError {
                 msg: format!("unknown builtin `{name}`"),
                 line: self.cur_line,
@@ -3142,6 +3301,23 @@ impl Vm {
         Ok(Value::str(line.trim_end().to_string()))
     }
 
+}
+
+/// §15: reading a weak yields the `(T, null)` pad: a live referent in
+/// slot 0; an expired reference reads as the null side, never dangling.
+fn weak_read(v: Value) -> Value {
+    match v {
+        Value::Weak(w) => match w.upgrade() {
+            Some(inner) => {
+                Value::Tuple(Arc::new(Mutex::new(vec![inner, Value::Nothing])))
+            }
+            None => Value::Tuple(Arc::new(Mutex::new(vec![
+                Value::Nothing,
+                Value::Nothing,
+            ]))),
+        },
+        other => other,
+    }
 }
 
 fn primitive_type(name: &str) -> Option<TypeRepr> {

@@ -9,7 +9,7 @@ use std::collections::{HashMap, HashSet};
 /// Names that always resolve without declaration.
 const AMBIENT: &[&str] = &[
     "print", "read", "readInto", "readDialogue", "assert", "typeof", "len", "str", "int",
-    "float", "env", "clock", "nav", "ui", "route", "onClick", "weak", "channel", "spawn",
+    "float", "env", "clock", "nav", "ui", "route", "onClick", "onInput", "weak", "channel", "spawn",
     "parallel", "zapYaml", "val", "thisShell", "math", "json", "exit", "List", "Map", "null", "true",
     "false", "int", "float", "str", "bool", "bytes", "Err", "poison", "any", "args", "Box",
 ];
@@ -937,6 +937,12 @@ impl Checker<'_> {
                     self.arity_check(callee, args, module, fname);
                     self.with_captured(|c| {
                         c.scope.push(HashMap::new());
+                        // the trailing block is a lambda whose param is
+                        // `event` (interp binds it the same way)
+                        c.scope.last_mut().unwrap().insert(
+                            "event".to_string(),
+                            Binding { copyable: false, ty: VarTy::Unknown },
+                        );
                         c.block(body, module, fname);
                         c.scope.pop();
                     });

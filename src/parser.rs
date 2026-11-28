@@ -932,19 +932,19 @@ impl Parser {
         loop {
             // stop at statement boundary: newline before operator ends expr
             let (op, prec) = match self.peek() {
-                Tok::EqEq => (BinOp::Eq, 1),
-                Tok::NotEq => (BinOp::Ne, 1),
-                Tok::Lt => (BinOp::Lt, 2),
-                Tok::Gt => (BinOp::Gt, 2),
-                Tok::LtEq => (BinOp::Le, 2),
-                Tok::GtEq => (BinOp::Ge, 2),
+                Tok::EqEq => (BinOp::Eq, 2),
+                Tok::NotEq => (BinOp::Ne, 2),
+                Tok::Lt => (BinOp::Lt, 3),
+                Tok::Gt => (BinOp::Gt, 3),
+                Tok::LtEq => (BinOp::Le, 3),
+                Tok::GtEq => (BinOp::Ge, 3),
                 Tok::KwAnd => (BinOp::And, 1),
                 Tok::KwOr | Tok::Pipe => (BinOp::Or, 0),
-                Tok::Plus => (BinOp::Add, 3),
-                Tok::Minus => (BinOp::Sub, 3),
-                Tok::Star => (BinOp::Mul, 4),
-                Tok::Slash => (BinOp::Div, 4),
-                Tok::Percent => (BinOp::Mod, 4),
+                Tok::Plus => (BinOp::Add, 4),
+                Tok::Minus => (BinOp::Sub, 4),
+                Tok::Star => (BinOp::Mul, 5),
+                Tok::Slash => (BinOp::Div, 5),
+                Tok::Percent => (BinOp::Mod, 5),
                 Tok::KwAs if !self.in_if_cond => {
                     // cast: expr as Type — lowest precedence postfix.
                     // In an `if` condition a trailing `as name` is the
