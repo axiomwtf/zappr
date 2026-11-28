@@ -7,7 +7,7 @@
 //! text layout, selection — is Rust here; the loader only uploads
 //! pixels and mirrors the finalized selection to the clipboard.
 
-use super::guifont::{raster_run, CharBox, FontStore};
+use super::guifont::{raster_dots, raster_run, CharBox, FontStore};
 use super::{diff_damage, fire_click, hit_test, layout_paint, draw_text, TextOut, Gui,
             ZInvokeCb, ZRefreshCb, ZUiC};
 use std::cell::UnsafeCell;
@@ -99,9 +99,15 @@ unsafe fn paint_texts(g: &mut Gui) -> Vec<CharBox> {
         let line = li as u32;
         match fonts().locate(&op.fam) {
             Some((id, f)) => {
-                boxes.extend(raster_run(&mut g.fb, g.fb_w, g.fb_h, f, id,
-                                        glyph_cache(), op.x, op.y, op.px,
-                                        &op.s, op.color, line));
+                if op.dot {
+                    boxes.extend(raster_dots(&mut g.fb, g.fb_w, g.fb_h, f, id,
+                                             glyph_cache(), op.x, op.y, op.px,
+                                             &op.s, op.color, line));
+                } else {
+                    boxes.extend(raster_run(&mut g.fb, g.fb_w, g.fb_h, f, id,
+                                            glyph_cache(), op.x, op.y, op.px,
+                                            &op.s, op.color, line));
+                }
             }
             None => {
                 // builtin 8x8 bitmap fallback, scaled to the request
@@ -264,6 +270,7 @@ pub unsafe extern "C" fn zap_gui_attach(
                 mouse: (-1, -1),
                 mouse_down: false,
                 hover: None,
+                dot_matrix: false,
             },
             prev: vec![0u32; (w * h) as usize],
             glyphs: Vec::new(),

@@ -731,7 +731,7 @@ pub fn open(win: &ZUiC, efficient: bool) -> Result<Option<(Box<WConn>, Gui)>, St
         fb_w: w, fb_h: h,
         fb: vec![0xfff2f2f2; (w * h) as usize],
         laid: Vec::new(), texts: Vec::new(),
-        mouse: (-1, -1), mouse_down: false, hover: None,
+        mouse: (-1, -1), mouse_down: false, hover: None, dot_matrix: false,
     };
     Ok(Some((c, g)))
 }

@@ -329,7 +329,7 @@ impl TextOut for GdiText<'_> {
     fn blit(&self, g: &mut Gui) -> Vec<(u32, u32, u32, u32)> {
         let mut rects = Vec::new();
         unsafe {
-            for TextOp { x, y, s, color, fam, px } in g.texts.drain(..) {
+            for TextOp { x, y, s, color, fam, px, .. } in g.texts.drain(..) {
                 let hf = self.font_for(&fam, px);
                 let mut tw = (s.chars().count() as i32 * px) / 2;
                 let th = px + px / 3;
@@ -417,7 +417,7 @@ pub fn open(win: &ZUiC, efficient: bool) -> Result<Option<(Box<WinConn>, Gui)>, 
             fb_w: w as u32, fb_h: h as u32,
             fb: vec![0xfff2f2f2; (w * h) as usize],
             laid: Vec::new(), texts: Vec::new(),
-            mouse: (-1, -1), mouse_down: false, hover: None,
+            mouse: (-1, -1), mouse_down: false, hover: None, dot_matrix: false,
         };
         Ok(Some((c, g)))
     }

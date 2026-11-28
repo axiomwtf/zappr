@@ -657,6 +657,156 @@ pub fn raster_run(
     boxes
 }
 
+/// Dot-matrix text — the axiom.site look: every glyph is sampled onto
+/// a 7×13 grid (one advance wide, ascender-to-descender tall) and drawn
+/// as round dots. A cell lights when the glyph covers ≥45% of it; dots
+/// are 0.86 of a pitch across. Same pen/baseline contract as
+/// `raster_run`, and the same per-char boxes for selection.
+pub fn raster_dots(
+    fb: &mut [u32],
+    fbw: u32,
+    fbh: u32,
+    font: &Font,
+    font_id: usize,
+    cache: &mut HashMap<(usize, u16), Vec<Vec<(f32, f32)>>>,
+    x0: i32,
+    baseline: i32,
+    px: i32,
+    s: &str,
+    color: u32,
+    line: u32,
+) -> Vec<CharBox> {
+    const COLS: usize = 7;
+    const ROWS: usize = 13;
+    /// em distance from the grid top down to the baseline
+    const TOP_EM: f32 = 0.8;
+    /// coverage fraction that lights a cell
+    const COV_MIN: f32 = 0.45;
+    /// mask pixels per dot cell — the site's 140px sample ≈ 12/cell,
+    /// 8 keeps curves honest without burning wasm cycles
+    const SS: usize = 8;
+    /// dot diameter as a fraction of the cell pitch (site: stroke .86)
+    const DOT_F: f32 = 0.43;
+
+    let scale = px as f32 / font.upem();
+    let upem = font.upem();
+    let mw = (COLS * SS) as u32;
+    let mh = (ROWS * SS) as u32;
+    let mut mask = vec![0u32; (mw * mh) as usize];
+    let mut boxes = Vec::with_capacity(s.chars().count());
+    let mut pen = x0 as f32;
+    for ch in s.chars() {
+        let gid = font.glyph_index(ch);
+        let adv = font.advance(gid) as f32 * scale;
+        let cell_px = adv / COLS as f32;
+        let grid_h = cell_px * ROWS as f32;
+        let grid_top = baseline as f32 - TOP_EM * px as f32;
+        boxes.push(CharBox {
+            x: pen as i32,
+            y: grid_top.floor() as i32,
+            w: (adv.ceil() as i32).max(1),
+            h: grid_h.ceil() as i32,
+            line,
+            ch,
+        });
+        if ch.is_whitespace() || gid == 0 || adv <= 1.0 || cell_px <= 0.0 {
+            pen += adv;
+            continue;
+        }
+        // font units → mask px: the grid is adv_em wide, so 1em is
+        // SS*COLS/adv_em mask px; y flips with the baseline TOP_EM
+        // below the grid top
+        let adv_em = (adv / px.max(1) as f32).max(0.01);
+        let k = (SS * COLS) as f32 / adv_em;
+        let m = [k / upem, 0.0, 0.0, -k / upem, 0.0, TOP_EM * k];
+        let polys = cache
+            .entry((font_id, gid))
+            .or_insert_with(|| {
+                let mut out = Vec::new();
+                font.outline(gid, &[1.0, 0.0, 0.0, 1.0, 0.0, 0.0], 0, &mut out);
+                out
+            })
+            .clone();
+        let mut edges: Vec<(f32, f32, f32, f32)> = Vec::new();
+        for poly in &polys {
+            for i in 0..poly.len() {
+                let a = poly[i];
+                let b = poly[(i + 1) % poly.len()];
+                let tx = |p: (f32, f32)| {
+                    (m[0] * p.0 + m[2] * p.1 + m[4], m[1] * p.0 + m[3] * p.1 + m[5])
+                };
+                let (ax, ay) = tx(a);
+                let (bx, by) = tx(b);
+                edges.push((ax, ay, bx, by));
+            }
+        }
+        for v in mask.iter_mut() {
+            *v = 0;
+        }
+        raster_edges(&mut mask, mw, mh, &edges, 0xffffff);
+        let r = DOT_F * cell_px;
+        for row in 0..ROWS {
+            for col in 0..COLS {
+                let mut sum = 0u32;
+                for yy in row * SS..(row + 1) * SS {
+                    let base = yy * mw as usize + col * SS;
+                    for xx in 0..SS {
+                        sum += (mask[base + xx] >> 16) & 255;
+                    }
+                }
+                if sum as f32 / (SS * SS * 255) as f32 >= COV_MIN {
+                    let cx = pen + (col as f32 + 0.5) * cell_px;
+                    let cy = grid_top + (row as f32 + 0.5) * cell_px;
+                    dot_px(fb, fbw, fbh, cx, cy, r, color);
+                }
+            }
+        }
+        pen += adv;
+    }
+    boxes
+}
+
+/// one round dot, 4×4 sub-sampled coverage blended over the fb —
+/// the SVG round-cap equivalent
+fn dot_px(fb: &mut [u32], fbw: u32, fbh: u32, cx: f32, cy: f32, r: f32, color: u32) {
+    if r <= 0.0 {
+        return;
+    }
+    let x0 = (cx - r).floor().max(0.0) as i32;
+    let x1 = (cx + r).ceil().min(fbw as f32) as i32;
+    let y0 = (cy - r).floor().max(0.0) as i32;
+    let y1 = (cy + r).ceil().min(fbh as f32) as i32;
+    let r2 = r * r;
+    let (cr, cg, cb) =
+        (((color >> 16) & 255) as f32, ((color >> 8) & 255) as f32, (color & 255) as f32);
+    for y in y0..y1 {
+        for x in x0..x1 {
+            let mut cov = 0f32;
+            for sy in 0..4 {
+                for sx in 0..4 {
+                    let dx = x as f32 + (sx as f32 + 0.5) / 4.0 - cx;
+                    let dy = y as f32 + (sy as f32 + 0.5) / 4.0 - cy;
+                    if dx * dx + dy * dy <= r2 {
+                        cov += 1.0 / 16.0;
+                    }
+                }
+            }
+            if cov <= 0.0 {
+                continue;
+            }
+            let p = &mut fb[y as usize * fbw as usize + x as usize];
+            let d = *p;
+            let dr = ((d >> 16) & 255) as f32;
+            let dg = ((d >> 8) & 255) as f32;
+            let db = (d & 255) as f32;
+            let rr = (dr + (cr - dr) * cov) as u32;
+            let gg = (dg + (cg - dg) * cov) as u32;
+            let bb = (db + (cb - db) * cov) as u32;
+            *p = 0xff00_0000 | (rr << 16) | (gg << 8) | bb;
+        }
+    }
+}
+
 /// analytic scanline fill: exact x crossings, nonzero winding, 4
 /// vertical sub-samples → alpha coverage per pixel, blended over the
 /// existing framebuffer content

@@ -225,6 +225,8 @@ pub struct TextOp {
     pub color: u32,
     pub fam: String,
     pub px: i32,
+    /// render as a dot matrix (guifont::raster_dots) instead of solid glyphs
+    pub dot: bool,
 }
 
 pub struct Gui {
@@ -238,6 +240,9 @@ pub struct Gui {
     /// topmost element under the pointer last frame — repaint only when
     /// this changes, not on every motion event
     pub hover: Option<*mut ZUiC>,
+    /// window-level `dotMatrix` prop: while the window is painted this
+    /// is set, and text ops inherit it unless the element overrides
+    pub dot_matrix: bool,
 }
 
 /// topmost laid-out element containing (x, y), or None
@@ -532,6 +537,7 @@ fn paint(g: &mut Gui, u: &ZUiC, r: Rect, t: &dyn TextOut) {
     match kind.as_str() {
         "window" => {
             paint_round_rect(g, r, color_of(u, "background", 0xf2f2f2), rad);
+            g.dot_matrix = prop_i64(u, "dotMatrix", 0) != 0;
             if prop_i64(u, "dots", 0) != 0 {
                 paint_dots(g, r, color_of(u, "dotColor", 0xffffff),
                            prop_i64(u, "dotPitch", 14) as i32,
@@ -548,7 +554,7 @@ fn paint(g: &mut Gui, u: &ZUiC, r: Rect, t: &dyn TextOut) {
                     Some("right") => r.x + r.w - tw - 4,
                     _ => r.x + 4,
                 };
-                emit_text(g, t, x, r.y + 4, &txt, col, &fam, px, r);
+                emit_text(g, t, x, r.y + 4, &txt, col, &fam, px, dot_flag(u, g), r);
             }
         }
         "button" => {
@@ -574,7 +580,7 @@ fn paint(g: &mut Gui, u: &ZUiC, r: Rect, t: &dyn TextOut) {
             if let Some(txt) = prop_str(u, "text") {
                 let (fam, px) = font_req(u, &kind);
                 let (tw, _) = t.measure(&fam, px, &txt);
-                emit_text(g, t, r.x + (r.w - tw) / 2, r.y + 4, &txt, fg, &fam, px, r);
+                emit_text(g, t, r.x + (r.w - tw) / 2, r.y + 4, &txt, fg, &fam, px, dot_flag(u, g), r);
             }
         }
         "input" => {
@@ -586,7 +592,7 @@ fn paint(g: &mut Gui, u: &ZUiC, r: Rect, t: &dyn TextOut) {
             let has = prop_str(u, "value").is_some() || prop_str(u, "text").is_some();
             let (fam, px) = font_req(u, &kind);
             let col = if has { color_of(u, "color", 0x1a1a1a) } else { 0x999999 };
-            emit_text(g, t, r.x + 6, r.y + 4, &val, col, &fam, px, r);
+            emit_text(g, t, r.x + 6, r.y + 4, &val, col, &fam, px, dot_flag(u, g), r);
         }
         _ => {
             // containers/passthrough kinds: transparent unless themed
@@ -602,16 +608,25 @@ fn paint(g: &mut Gui, u: &ZUiC, r: Rect, t: &dyn TextOut) {
     }
 }
 
+/// dotMatrix resolution: the element's own prop wins (0 disables even
+/// under a dotMatrix window), otherwise inherit the window default
+fn dot_flag(u: &ZUiC, g: &Gui) -> bool {
+    match prop_i64(u, "dotMatrix", -1) {
+        d if d >= 0 => d != 0,
+        _ => g.dot_matrix,
+    }
+}
+
 /// draw text at (x, top_y) inside rect r — external engines get a
 /// baseline-adjusted TextOp, bitmap draws immediately.
 fn emit_text(g: &mut Gui, t: &dyn TextOut, x: i32, top: i32, s: &str,
-             color: u32, fam: &str, px: i32, r: Rect) {
+             color: u32, fam: &str, px: i32, dot: bool, r: Rect) {
     if t.external() {
         let (_, th) = t.measure(fam, px, s);
         let _ = th;
         g.texts.push(TextOp {
             x, y: baseline_y(r, th, px), s: s.to_string(),
-            color, fam: fam.to_string(), px,
+            color, fam: fam.to_string(), px, dot,
         });
     } else {
         let sc = ((px.max(8) + 7) / 8).max(1);
@@ -665,6 +680,7 @@ fn layout_paint(g: &mut Gui, root: *mut ZUiC, t: &dyn TextOut) {
         g.laid[0].r.h = g.fb_h as i32;
     }
     let laid = core::mem::take(&mut g.laid);
+    g.dot_matrix = false;
     for l in &laid {
         let el = unsafe { &*l.el };
         paint(g, el, l.r, t);
