@@ -62,9 +62,13 @@ fn dispatch(cmd: &str, rest: &[String]) -> Result<(), String> {
         "fmt" => cmd_fmt(rest),
         "verify" => cmd_verify(rest),
         "copyright" => cmd_copyright(rest),
-        "__hostblob" => codegen::make_host_blob(
-            rest.first().map(String::as_str).unwrap_or(""),
-        ).map(|_| ()),
+        "__hostblob" => {
+            let mut it = rest.iter();
+            let target = it.next().map(String::as_str).unwrap_or("");
+            let file = it.next().map(String::as_str).unwrap_or("");
+            codegen::make_host_blob(target, file)
+                .map(|_| ())
+        }
         other => cmd_custom(other, rest),
     }
 }
