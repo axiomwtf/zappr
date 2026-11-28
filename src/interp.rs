@@ -1659,7 +1659,7 @@ impl Vm {
         }
         // builtins / ambient namespaces
         match name {
-            "print" | "read" | "readInto" | "readDialogue" | "assert" | "typeof" | "len" | "str" | "int" | "float" | "env" | "clock" | "nav" | "ui" | "route" | "onClick" | "onInput" | "weak" | "channel" | "spawn" | "parallel" | "shell" | "math" | "json" | "exit" => {
+            "print" | "read" | "readInto" | "readDialogue" | "assert" | "typeof" | "len" | "str" | "int" | "float" | "env" | "clock" | "nav" | "ui" | "route" | "onClick" | "onInput" | "weak" | "channel" | "spawn" | "parallel" | "shell" | "file" | "math" | "json" | "exit" => {
                 return Ok(Value::Func(Arc::new(FuncVal {
                     name: name.to_string(),
                     params: vec![],
@@ -1783,6 +1783,14 @@ impl Vm {
                     line: self.cur_line,
                 })
             }
+            Value::Err(e) => match name {
+                "msg" => Ok(Value::str(e.msg.clone())),
+                "origin" => Ok(Value::str(e.origin.clone())),
+                _ => Err(RuntimeError {
+                    msg: format!("no field `{name}` on Err"),
+                    line: self.cur_line,
+                }),
+            },
             Value::Tuple(t) => {
                 if let Some(idx) = name
                     .strip_prefix("__idx_")
@@ -3046,6 +3054,18 @@ impl Vm {
                 let url = args.first().map(|v| v.display()).unwrap_or_default();
                 self.nav_dispatch(&url)?;
                 Ok(Some(Value::Nothing))
+            }
+            "file.read" => {
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                match std::fs::read(&path) {
+                    Ok(bytes) => Ok(Some(Value::str(
+                        String::from_utf8_lossy(&bytes).to_string(),
+                    ))),
+                    Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
+                        msg: e.to_string(),
+                        origin: "file.read".into(),
+                    })))),
+                }
             }
             "shell.run" => {
                 let cmd = args.first().map(|v| v.display()).unwrap_or_default();
