@@ -12,10 +12,10 @@
 
 Zappr is a compiled, fully native programming language. The tool is `zap`: one binary that is compiler, build driver, runner, package manager and formatter at once. There is no separate compiler entry point and no tooling split — `zap` is the only way in.
 
-Zappr yoinks the good parts of C, C++, TypeScript, Rust, Go and the rest, and leaves the bad parts. It compiles to Linux, Windows and the Web, all native. Native UI is built into the language, not bolted on. Configuration is one `Zappr.yaml`. Compile goal: **under 5 seconds for a full build**, incremental builds faster.
+Zappr yoinks the good parts of C, C++, TypeScript, Rust, Go and the rest, and leaves the bad parts. It compiles to Linux and Windows, all native. Native UI is built into the language, not bolted on. Configuration is one `Zappr.yaml`. Compile goal: **under 5 seconds for a full build**, incremental builds faster.
 
 ```
-zap build          → one executable per platform, or app.wasm + 404.html for web
+zap build          → one executable per platform
 ```
 
 The compiler is written in Rust (edition 2024), permanently. Zappr is not self-hosted and is not intended to be. The compiler is an axiom tool; axiom tools are Rust.
@@ -43,7 +43,7 @@ Zappr follows the axiom philosophies:
 2. **Native, not a wrapper.** Zappr drives its own codegen, its own linker configuration, its own everything. Zappr's build pipeline never delegates compilation, linking or verification to external tools — no gcc, no rustc, no chained or wrapped tooling, no verify-via. **One tool: zap.** This law governs zap's pipeline, not programs: a program built *by* zap may call whatever std functions it wants (§20) — that is program behavior, not tool chaining.
 3. **Minimal configuration.** One `Zappr.yaml`, easy to read, edit and parse. Unknown keys are errors; defaults exist but are never silent (see §19).
 4. **Signed by default.** Every build artifact is Ed25519-signed; `zap verify` checks it.
-5. **One artifact per platform.** Linux gets one executable. Windows gets one executable. Web gets one `.wasm` plus one loader page — see §18.1. How static those executables are is principle 6's business, not this one's.
+5. **One artifact per platform.** Linux gets one executable. Windows gets one executable. How static those executables are is principle 6's business, not this one's.
 6. **Static linking.** Only base system libraries (libc, libm, libgcc and the loader) remain dynamic.
 7. **Unix-y.** Familiar commands, fast, composable.
 8. **Detect or error — never guess.** License matching, config keys, artifact shapes: if zap cannot know, it refuses.
@@ -61,7 +61,7 @@ zap (one Rust binary)
 ├── call-collector → transitive closure of calls (the whole inclusion story, §12)
 ├── codegen        → artifact assembly: reachability packing + host stamping + signing (§18.1, §12)
 ├── linker config  → static binaries, Ed25519 signing
-└── ui runtime     → native renderer + canvas bridge for web
+└── ui runtime     → native renderer
 ```
 
 - **Parallel by module.** Independent `.znz` files compile concurrently, Go-style.
@@ -535,17 +535,17 @@ main() {
 }
 ```
 
-One rule: **mutate an element's property and it updates.** Setting `.text` patches exactly that node — on desktop in the native renderer, on web on the next canvas frame. No `getElementById`, no innerHTML, no re-render.
+One rule: **mutate an element's property and it updates.** Setting `.text` patches exactly that node in the native renderer. No `getElementById`, no innerHTML, no re-render.
 
 ### 16.2 Rendering law
 
-- **Always repainting.** The loop renders on every event-loop pass at the display's refresh cadence (`requestAnimationFrame` on web, a non-blocking pump natively), so state changes appear at max frame rate. There is no dirty gating and no sleeping.
+- **Always repainting.** The loop renders on every event-loop pass at the display's refresh cadence (a non-blocking pump), so state changes appear at max frame rate. There is no dirty gating and no sleeping.
 - **`frameRate: auto`** (default) — the app mirrors the device's *actual* frame production, exactly, absorbing its jitter, tracking changes mid-run. A number (`frameRate: 144`) is a hard lock.
 - **`efficientRedraw`** (default `false`) — when on, the renderer diffs each frame against what is actually on screen and redraws only the changed regions: a moved element repaints its old spot and its new spot, nothing else. No gating, no dirty tracking — every frame still renders, but only damaged areas are uploaded and composited. Off by default; the full-frame path is the reference behavior.
 
 ### 16.3 Routes
 
-Built in, no dependency, same API native and web:
+Built in, no dependency:
 
 ```go
 main() {
@@ -589,7 +589,7 @@ my-app/
 ```
 zap new my-app            /// scaffold project + Zappr.yaml
 zap run                   /// build (in-memory where possible) + execute
-zap build                 /// linux / windows / web — via flags or targets in Zappr.yaml
+zap build                 /// linux / windows — via flags or targets in Zappr.yaml
                            /// --release for dist/release, default dist/debug
 zap check                 /// type-check only, fast feedback
 zap test                  /// run zap/tests/test.znz and its pipeline
@@ -606,11 +606,9 @@ Artifacts land in `dist/`, named after the project, split by profile:
 dist/debug/<name>          /// zap build        (-O0 -g)
 dist/release/<name>        /// zap build --release  (-O2)
 dist/debug/<name>.exe      /// --target=windows
-dist/debug/app.wasm + 404.html      /// --target=web
 ```
 
 - **linux / windows:** one static executable per platform. License headers ride inside the binary as a comment section. The native renderer is statically linked Rust: Wayland (wl_shm + xdg-shell, real server-side decorations) on Linux; X11 is not used. Windows uses Win32 GDI. The executable is the zap host binary (the full Rust toolchain runtime) with the project source tree packed into a `ZAPP` footer archive; at startup the host extracts it to a content-keyed cache dir and runs `main` in-process. No external compiler, linker or runtime is involved at build or run time.
-- **web:** exactly two files: `app.wasm` (the whole program, UI engine included, compiled to `wasm32-wasip1`) and `404.html` (a small, static, self-contained loader stamped verbatim from inside zap, same bytes for every project — the fixed `app.wasm` name is what lets it fetch a relative URL from any static host). The project archive rides inside the `.wasm` as a `zappr` custom section; the loader carries a minimal WASI preview1 shim over an in-memory filesystem, extracts the archive before `_start`, and afterwards drives the GUI: the wasm host renders frames into an exported framebuffer and the page blits damage rects to a `<canvas>` via `putImageData`, feeding pointer events back through exported entry points. No JS shims beyond the loader, no bundler, no hidden third file.
 
 ### 18.2 Signing
 
@@ -636,7 +634,7 @@ zap fmt
 - `zap copyright headers` runs on **explicit intent only** — nothing touches files during build.
 - zap fuzzy-matches the project's `LICENSE` file against known licenses (same mechanism as GitHub: hash, similarity score, confidence threshold). No match → hard error; `license:` in `Zappr.yaml` overrides detection.
 - Headers are idempotent and stale headers are updated in place.
-- Headers survive compilation: as a comment in the web artifacts, as a comment section inside native binaries. The license travels with the artifact.
+- Headers survive compilation: as a comment section inside native binaries. The license travels with the artifact.
 
 ---
 
@@ -655,7 +653,6 @@ licenseHolder: axiomwtf     /// optional — for zap copyright headers
 targets:                    /// optional — default is the host
   - linux
   - windows
-  - web
 
 stateTtl: 10m               /// optional — WARNING if omitted (§19.1)
 frameRate: auto             /// optional — auto or a number (§16.2)

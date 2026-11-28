@@ -225,8 +225,6 @@ pub struct TextOp {
     pub color: u32,
     pub fam: String,
     pub px: i32,
-    /// render as a dot matrix (guifont::raster_dots) instead of solid glyphs
-    pub dot: bool,
 }
 
 pub struct Gui {
@@ -240,9 +238,6 @@ pub struct Gui {
     /// topmost element under the pointer last frame — repaint only when
     /// this changes, not on every motion event
     pub hover: Option<*mut ZUiC>,
-    /// window-level `dotMatrix` prop: while the window is painted this
-    /// is set, and text ops inherit it unless the element overrides
-    pub dot_matrix: bool,
 }
 
 /// topmost laid-out element containing (x, y), or None
@@ -257,7 +252,7 @@ pub fn hit_test(g: &Gui, x: i32, y: i32) -> Option<*mut ZUiC> {
 }
 
 /// does the element have click handlers? → hand cursor (§16: arrow
-/// everywhere else). Shared by the wayland and web backends.
+/// everywhere else). Shared by the native backends.
 pub(crate) unsafe fn zui_clickable(el: *mut ZUiC) -> bool {
     if el.is_null() {
         return false;
@@ -367,7 +362,7 @@ fn layout(g: &mut Gui, u: *mut ZUiC, x: i32, y: i32, w: i32, t: &dyn TextOut) ->
     let pad = prop_i64(uref, "padding", 8) as i32;
     let gap = prop_i64(uref, "gap", 4) as i32;
     // the window's width/height props are its native window size, not a
-    // layout constraint — the web window fills the framebuffer, and a
+    // layout constraint — the window fills the framebuffer, and a
     // width clamp here painted the background short (black side-bar)
     let eh = if is_win { -1 } else { prop_i64(uref, "height", -1) };
     let ew = if is_win { -1 } else { prop_i64(uref, "width", -1) };
@@ -537,7 +532,6 @@ fn paint(g: &mut Gui, u: &ZUiC, r: Rect, t: &dyn TextOut) {
     match kind.as_str() {
         "window" => {
             paint_round_rect(g, r, color_of(u, "background", 0xf2f2f2), rad);
-            g.dot_matrix = prop_i64(u, "dotMatrix", 0) != 0;
             if prop_i64(u, "dots", 0) != 0 {
                 paint_dots(g, r, color_of(u, "dotColor", 0xffffff),
                            prop_i64(u, "dotPitch", 14) as i32,
@@ -554,7 +548,7 @@ fn paint(g: &mut Gui, u: &ZUiC, r: Rect, t: &dyn TextOut) {
                     Some("right") => r.x + r.w - tw - 4,
                     _ => r.x + 4,
                 };
-                emit_text(g, t, x, r.y + 4, &txt, col, &fam, px, dot_flag(u, g), r);
+                emit_text(g, t, x, r.y + 4, &txt, col, &fam, px, r);
             }
         }
         "button" => {
@@ -580,7 +574,7 @@ fn paint(g: &mut Gui, u: &ZUiC, r: Rect, t: &dyn TextOut) {
             if let Some(txt) = prop_str(u, "text") {
                 let (fam, px) = font_req(u, &kind);
                 let (tw, _) = t.measure(&fam, px, &txt);
-                emit_text(g, t, r.x + (r.w - tw) / 2, r.y + 4, &txt, fg, &fam, px, dot_flag(u, g), r);
+                emit_text(g, t, r.x + (r.w - tw) / 2, r.y + 4, &txt, fg, &fam, px, r);
             }
         }
         "input" => {
@@ -592,7 +586,7 @@ fn paint(g: &mut Gui, u: &ZUiC, r: Rect, t: &dyn TextOut) {
             let has = prop_str(u, "value").is_some() || prop_str(u, "text").is_some();
             let (fam, px) = font_req(u, &kind);
             let col = if has { color_of(u, "color", 0x1a1a1a) } else { 0x999999 };
-            emit_text(g, t, r.x + 6, r.y + 4, &val, col, &fam, px, dot_flag(u, g), r);
+            emit_text(g, t, r.x + 6, r.y + 4, &val, col, &fam, px, r);
         }
         _ => {
             // containers/passthrough kinds: transparent unless themed
@@ -608,25 +602,16 @@ fn paint(g: &mut Gui, u: &ZUiC, r: Rect, t: &dyn TextOut) {
     }
 }
 
-/// dotMatrix resolution: the element's own prop wins (0 disables even
-/// under a dotMatrix window), otherwise inherit the window default
-fn dot_flag(u: &ZUiC, g: &Gui) -> bool {
-    match prop_i64(u, "dotMatrix", -1) {
-        d if d >= 0 => d != 0,
-        _ => g.dot_matrix,
-    }
-}
-
 /// draw text at (x, top_y) inside rect r — external engines get a
 /// baseline-adjusted TextOp, bitmap draws immediately.
 fn emit_text(g: &mut Gui, t: &dyn TextOut, x: i32, top: i32, s: &str,
-             color: u32, fam: &str, px: i32, dot: bool, r: Rect) {
+             color: u32, fam: &str, px: i32, r: Rect) {
     if t.external() {
         let (_, th) = t.measure(fam, px, s);
         let _ = th;
         g.texts.push(TextOp {
             x, y: baseline_y(r, th, px), s: s.to_string(),
-            color, fam: fam.to_string(), px, dot,
+            color, fam: fam.to_string(), px,
         });
     } else {
         let sc = ((px.max(8) + 7) / 8).max(1);
@@ -640,32 +625,10 @@ impl DirtyClear for ZUiC {
     fn dirty_flag_clear(&mut self) {}
 }
 
-/// The loaded project's root, recorded by the CLI loader for subsystems
-/// that resolve project-relative files outside `Project` (the GUI font
-/// store reads `fonts/*.ttf` lazily inside the renderer).
-static PROJECT_ROOT: std::sync::RwLock<Option<std::path::PathBuf>> =
-    std::sync::RwLock::new(None);
-
-pub fn set_project_root(p: std::path::PathBuf) {
-    if let Ok(mut g) = PROJECT_ROOT.write() {
-        *g = Some(p);
-    }
-}
-
-pub fn project_root() -> Option<std::path::PathBuf> {
-    PROJECT_ROOT.read().ok()?.clone()
-}
-
-#[cfg(target_os = "wasi")]
-mod guifont;
 #[cfg(unix)]
 mod wayland;
 #[cfg(target_os = "windows")]
 mod win32;
-#[cfg(target_os = "wasi")]
-mod wasi_gui;
-#[cfg(target_os = "wasi")]
-pub use wasi_gui::*;
 
 // bridge fns used by the platform backend — operate on the shared Gui type
 fn layout_paint(g: &mut Gui, root: *mut ZUiC, t: &dyn TextOut) {
@@ -680,7 +643,6 @@ fn layout_paint(g: &mut Gui, root: *mut ZUiC, t: &dyn TextOut) {
         g.laid[0].r.h = g.fb_h as i32;
     }
     let laid = core::mem::take(&mut g.laid);
-    g.dot_matrix = false;
     for l in &laid {
         let el = unsafe { &*l.el };
         paint(g, el, l.r, t);
@@ -788,7 +750,7 @@ pub unsafe extern "C" fn zap_gui_run(root: *mut ZUiC, invoke: ZInvokeCb, refresh
     }
     #[cfg(not(any(unix, target_os = "windows")))]
     {
-        // no native windowing on this target (wasi/web): headless
+        // no native windowing on this target: headless
         let _ = (root, invoke, refresh, efficient, frame_ms);
         0
     }

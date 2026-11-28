@@ -18,7 +18,6 @@ use zapgui::{
     ZInvokeCb, ZPairC, ZRefreshCb, ZUiC, ZValC, ZValU, ZVecC, Z_BOOL, Z_BYTES,
     Z_FLOAT, Z_FUNC, Z_INT, Z_LIST, Z_NOTHING, Z_STR,
 };
-#[cfg(not(target_os = "wasi"))]
 use zapgui::zap_gui_run;
 
 /// The Vm currently inside `ui.run` — set for the duration of the
@@ -304,34 +303,11 @@ pub fn run(win: &Arc<Mutex<UiElement>>, vm: *mut Vm, efficient: bool, frame_ms: 
         LAST_TREE = el_to_zui(win);
         let cb: ZInvokeCb = Some(host_invoke);
         let rcb: ZRefreshCb = Some(host_refresh);
-        #[cfg(target_os = "wasi")]
-        {
-            // wasm can't block: attach the tree and let the JS shim
-            // drive zap_gui_feed/zap_gui_step from the browser event
-            // loop. The marshalled tree and HOST_VM stay alive for the
-            // life of the page, intentionally not freed.
-            // Size: the loader exports the viewport as ZAP_GUI_SIZE=WxH
-            // (§18.1 — the web canvas is the full window, no letterbox);
-            // headless/other wasi hosts fall back to 800x600.
-            let (w, h) = std::env::var("ZAP_GUI_SIZE")
-                .ok()
-                .and_then(|s| {
-                    let (a, b) = s.split_once('x')?;
-                    Some((a.trim().parse::<i32>().ok()?, b.trim().parse::<i32>().ok()?))
-                })
-                .filter(|(w, h)| *w > 0 && *h > 0)
-                .unwrap_or((800, 600));
-            let _ = zapgui::zap_gui_attach(LAST_TREE, cb, rcb, w, h, efficient as i32, frame_ms as i32);
-            return 1;
-        }
-        #[cfg(not(target_os = "wasi"))]
-        {
-            let r = zap_gui_run(LAST_TREE, cb, rcb, efficient as i32, frame_ms as i32);
-            free_zui(LAST_TREE);
-            LAST_TREE = std::ptr::null_mut();
-            HOST_EL.with(|c| *c.borrow_mut() = None);
-            HOST_VM = std::ptr::null_mut();
-            return r;
-        }
+        let r = zap_gui_run(LAST_TREE, cb, rcb, efficient as i32, frame_ms as i32);
+        free_zui(LAST_TREE);
+        LAST_TREE = std::ptr::null_mut();
+        HOST_EL.with(|c| *c.borrow_mut() = None);
+        HOST_VM = std::ptr::null_mut();
+        return r;
     }
 }

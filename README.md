@@ -6,7 +6,7 @@
 
 **One language. One tool. One artifact per platform.**
 
-Zappr is a compiled, fully native programming language. The tool is `zap`: one binary that is compiler, build driver, runner, package manager and formatter at once. There is no separate compiler entry point and no tooling split — `zap` is the only way in. Zappr yoinks the good parts of C, C++, TypeScript, Rust, Go and the rest, and leaves the bad parts. It compiles to Linux, Windows and the Web, all native. Native UI is built into the language, not bolted on. Configuration is one `Zappr.yaml`. Compile goal: under 5 seconds for a full build, incremental builds faster. Zappr is owned by AXIOM.
+Zappr is a compiled, fully native programming language. The tool is `zap`: one binary that is compiler, build driver, runner, package manager and formatter at once. There is no separate compiler entry point and no tooling split — `zap` is the only way in. Zappr yoinks the good parts of C, C++, TypeScript, Rust, Go and the rest, and leaves the bad parts. It compiles to Linux and Windows, all native. Native UI is built into the language, not bolted on. Configuration is one `Zappr.yaml`. Compile goal: under 5 seconds for a full build, incremental builds faster. Zappr is owned by AXIOM.
 
 > **Status:** `0.2.0` (in development)
 
@@ -211,7 +211,7 @@ main() {
 }
 ```
 
-One rule: **mutate an element's property and it updates.** The loop repaints every event-loop pass at the display's refresh cadence (`requestAnimationFrame` on web, a non-blocking pump natively), and `efficientRedraw: true` limits uploads to damaged regions. `frameRate: auto` (default) mirrors the device's actual frame production; a number is a hard lock. Routes are built in, same API native and web: `route("/users/{id}", UserPage)` with path params binding like arguments; navigation is `nav.go("/settings")`.
+One rule: **mutate an element's property and it updates.** The loop repaints every event-loop pass at the display's refresh cadence (a non-blocking pump), and `efficientRedraw: true` limits uploads to damaged regions. `frameRate: auto` (default) mirrors the device's actual frame production; a number is a hard lock. Routes are built in: `route("/users/{id}", UserPage)` with path params binding like arguments; navigation is `nav.go("/settings")`.
 
 UI state has a three-tier lifecycle, automatic: hot (on screen), cold (navigated away, survives in RAM), gone (unused past `stateTtl`, default 10 minutes, LRU). zap warns when `stateTtl` is not declared.
 
@@ -247,7 +247,6 @@ licenseHolder: axiomwtf     /// optional — for zap copyright headers
 targets:                    /// optional — default is the host
   - linux
   - windows
-  - web
 
 stateTtl: 10m               /// optional — WARNING if omitted
 frameRate: auto             /// optional — auto or a number
@@ -294,7 +293,7 @@ my-app/
 ```bash
 zap new <name>            # scaffold project + Zappr.yaml
 zap run                   # build (in-memory where possible) + execute
-zap build                 # linux / windows / web — via flags or targets
+zap build                 # linux / windows — via flags or targets
 zap check                 # type-check only, fast feedback
 zap test                  # run zap/tests/test.znz and its pipeline
 zap fmt                   # the janitor
@@ -305,7 +304,6 @@ zap copyright headers     # stamp license headers, on explicit intent only
 ### Build outputs
 
 - **linux / windows:** one static executable per platform: the zap host binary with the project tree packed into a `ZAPP` footer archive, self-extracting and running `main` in-process. License headers ride inside the binary as a comment section.
-- **web:** exactly two files: `<name>.wasm` (the whole program compiled to `wasm32-wasip1`, project archive embedded as a `zappr` custom section) and `<name>.html` (a small, static, self-contained wasm loader stamped verbatim from inside zap, same bytes for every project). The loader carries a minimal WASI preview1 shim over an in-memory filesystem, then drives the GUI on a `<canvas>`: the host renders frames into an exported framebuffer and the page uploads damage rects per animation frame. No JS shims beyond the loader, no bundler, no hidden third file.
 
 ### zap fmt — the janitor
 
@@ -322,7 +320,7 @@ Headers are stamped idempotently; organize moves scattered files into proper fol
 
 ### Copyright headers
 
-`zap copyright headers` runs on **explicit intent only** — nothing touches files during build. zap fuzzy-matches the project's `LICENSE` against known licenses; no match is a hard error, `license:` in `Zappr.yaml` overrides detection. Headers survive compilation: as a comment in web artifacts, as a comment section inside native binaries. The license travels with the artifact.
+`zap copyright headers` runs on **explicit intent only** — nothing touches files during build. zap fuzzy-matches the project's `LICENSE` against known licenses; no match is a hard error, `license:` in `Zappr.yaml` overrides detection. Headers survive compilation: as a comment section inside native binaries. The license travels with the artifact.
 
 ## Performance budget
 

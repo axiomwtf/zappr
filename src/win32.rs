@@ -417,7 +417,7 @@ pub fn open(win: &ZUiC, efficient: bool) -> Result<Option<(Box<WinConn>, Gui)>, 
             fb_w: w as u32, fb_h: h as u32,
             fb: vec![0xfff2f2f2; (w * h) as usize],
             laid: Vec::new(), texts: Vec::new(),
-            mouse: (-1, -1), mouse_down: false, hover: None, dot_matrix: false,
+            mouse: (-1, -1), mouse_down: false, hover: None,
         };
         Ok(Some((c, g)))
     }

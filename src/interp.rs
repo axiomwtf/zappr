@@ -2874,9 +2874,8 @@ impl Vm {
                         _ => None,
                     })
                     .or_else(|| self.prog.ui.lock().unwrap().windows.first().cloned());
-                // §16.3 deep link: on web the loader passes the real URL
-                // path as a leading argv entry — dispatch it as the initial
-                // route before the first frame
+                // §16.3 deep link: a leading argv entry starting with '/'
+                // is dispatched as the initial route before the first frame
                 if let Some(initial) = self
                     .prog
                     .cli_args
@@ -2886,7 +2885,7 @@ impl Vm {
                     let initial = initial.clone();
                     self.nav_dispatch(&initial)?;
                 }
-                #[cfg(any(unix, windows, target_os = "wasi"))]
+                #[cfg(any(unix, windows))]
                 if let Some(w) = win {
                     let eff = self
                         .prog

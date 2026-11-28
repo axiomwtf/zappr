@@ -14,17 +14,8 @@ use std::path::PathBuf;
 
 const CACHE_VERSION: u8 = 3;
 
-// The AST cache rides the real filesystem. On WASI (web host) there is
-// no temp dir to consult — `std::env::temp_dir` panics — and an in-memory
-// shim filesystem has nothing to cache across runs, so no cache.
-#[cfg(not(target_os = "wasi"))]
 fn cache_dir() -> Option<PathBuf> {
     Some(std::env::temp_dir().join("zap-cache").join("ast"))
-}
-
-#[cfg(target_os = "wasi")]
-fn cache_dir() -> Option<PathBuf> {
-    None
 }
 
 /// Parse `src` through the content-keyed cache.

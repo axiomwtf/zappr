@@ -334,19 +334,6 @@ fn run_embedded(root: &Path, cli_args: &[String]) -> Result<(), String> {
     let p = std::sync::Arc::new(project::load(root, false)?);
     let mut vm = project::vm_for(&p)?;
     vm.set_cli_args(cli_args.to_vec());
-    #[cfg(target_os = "wasi")]
-    {
-        // on web, ui.run returns after attaching the GUI tree and the
-        // JS shim keeps calling back into the Vm (zap_gui_step → click
-        // handlers) after _start has returned; the Vm must be leaked
-        // so it outlives this stack frame.
-        let vm: &'static mut interp::Vm = Box::leak(Box::new(vm));
-        return match vm.run_main() {
-            Ok(_) => Ok(()),
-            Err(e) => Err(format!("runtime error: {}", e.msg)),
-        };
-    }
-    #[cfg(not(target_os = "wasi"))]
     match vm.run_main() {
         Ok(_) => Ok(()),
         Err(e) => Err(format!("runtime error: {}", e.msg)),
@@ -486,7 +473,7 @@ usage: zap <command>
 
   zap new <name>            scaffold project + Zappr.yaml
   zap run                   build (in-memory where possible) + execute
-  zap build                 linux / windows / web — via flags or targets in Zappr.yaml
+  zap build                 linux / windows — via flags or targets in Zappr.yaml
   zap check                 type-check only, fast feedback
   zap test                  run zap/tests/test.znz and its pipeline
   zap fmt                   the janitor (§18.3)

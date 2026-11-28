@@ -98,7 +98,6 @@ fn p_cli_contains(config: &crate::config::Config, rel: &str) -> bool {
 }
 
 pub fn load(dir: &Path, include_tests: bool) -> Result<Project, String> {    let root = find_root(dir)?;
-    zapgui::set_project_root(root.clone());
     let yaml_path = root.join("Zappr.yaml");
     let yaml_src = std::fs::read_to_string(&yaml_path)
         .map_err(|e| format!("cannot read {}: {e}", yaml_path.display()))?;
@@ -188,12 +187,6 @@ pub fn load(dir: &Path, include_tests: bool) -> Result<Project, String> {    let
 }
 
 pub fn find_root(dir: &Path) -> Result<PathBuf, String> {
-    // WASI (web host): the loader's in-memory filesystem has no
-    // canonicalize — std panics on it — and pre-pack paths are already
-    // rooted, so skip resolution there.
-    #[cfg(target_os = "wasi")]
-    let mut cur = dir.to_path_buf();
-    #[cfg(not(target_os = "wasi"))]
     let mut cur = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     loop {
         if cur.join("Zappr.yaml").exists() {
