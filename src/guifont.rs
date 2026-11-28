@@ -627,9 +627,9 @@ pub fn raster_run(
                     let a = poly[i];
                     let b = poly[(i + 1) % poly.len()];
                     edges.push((
-                        x0 as f32 + a.0 * scale,
+                        pen + a.0 * scale,
                         baseline as f32 - a.1 * scale,
-                        x0 as f32 + b.0 * scale,
+                        pen + b.0 * scale,
                         baseline as f32 - b.1 * scale,
                     ));
                 }
