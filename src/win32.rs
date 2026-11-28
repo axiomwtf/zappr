@@ -35,6 +35,8 @@ unsafe extern "system" {
         parent: Hwnd, menu: Hmenu, inst: Hinstance, param: *mut c_void) -> Hwnd;
     fn DefWindowProcW(hwnd: Hwnd, msg: u32, w: Wparam, l: Lparam) -> Lresult;
     fn GetMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32) -> Bool;
+    fn MsgWaitForMultipleObjectsEx(n: u32, handles: *const c_void, ms: u32,
+        mask: u32, flags: u32) -> u32;
     fn PeekMessageW(msg: *mut Msg, hwnd: Hwnd, min: u32, max: u32, remove: u32) -> Bool;
     fn TranslateMessage(msg: *const Msg) -> Bool;
     fn DispatchMessageW(msg: *const Msg) -> Lresult;
@@ -470,6 +472,10 @@ pub fn events(c: &mut WinConn, g: &mut Gui) -> PumpResult {
 
         g.mouse = c.mouse;
         g.mouse_down = c.mouse_down;
+        let hov = super::hit_test(g, g.mouse.0, g.mouse.1);
+        if hov != g.hover {
+            g.hover = hov;
+        }
         if let Some((x, y, pressed)) = c.click.take() {
             g.mouse = (x, y);
             if pressed {

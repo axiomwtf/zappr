@@ -274,6 +274,16 @@ struct XdgToplevelListener {
     wm_capabilities: unsafe extern "C" fn(*mut c_void, WlProxy, *mut c_void),
 }
 
+#[repr(C)]
+struct FrameListener {
+    done: unsafe extern "C" fn(*mut c_void, WlProxy, u32),
+}
+
+unsafe extern "C" fn frame_done_cb(d: *mut c_void, _cb: WlProxy, _serial: u32) {
+    let c = unsafe { &mut *(d as *mut WConn) };
+    c.frame_done = true;
+}
+
 /* ---- connection state ---- */
 
 #[derive(Clone,Copy)]
@@ -311,7 +321,6 @@ pub struct WConn {
     pub have_serial: bool,
     pub click: Option<(i32, i32, bool)>, // x, y, pressed
     pub had_press: bool,
-    pub dirty: bool,
     /// per-slot: compositor released the buffer back to us
     buf_free: [bool; 2],
     /// efficientRedraw (§16.2): diff frames, upload/damage only changes
@@ -320,6 +329,10 @@ pub struct WConn {
     slot_img: [Vec<u32>; 2],
     /// slot holding the last committed frame (damage diff target)
     last_slot: usize,
+    /// wl_surface.frame callback proxy + done flag: commit pacing.
+    /// A new one is requested on every commit; wait_frame blocks on it.
+    frame_cb: WlProxy,
+    frame_done: bool,
     pool_fd: c_int,
     pub mouse: (i32, i32),
     pub mouse_down: bool,
@@ -367,7 +380,8 @@ unsafe extern "C" fn ptr_enter(_d: *mut c_void, _p: WlProxy, _serial: u32, _sf: 
 unsafe extern "C" fn ptr_leave(_d: *mut c_void, _p: WlProxy, _s: u32, _sf: WlProxy) {}
 unsafe extern "C" fn ptr_motion(d: *mut c_void, _p: WlProxy, _t: u32, x: i32, y: i32) {
     let c = unsafe { &mut *(d as *mut WConn) };
-    // no dirty here: events() repaints only when the hover target changes
+    // no dirty flags: the pump repaints on every frame beat and the
+    // pixel diff finds what moved
     c.mouse = (fixed(x), fixed(y));
 }
 unsafe extern "C" fn ptr_button(d: *mut c_void, _p: WlProxy, _serial: u32, _t: u32, _btn: u32, state: u32) {
@@ -376,7 +390,6 @@ unsafe extern "C" fn ptr_button(d: *mut c_void, _p: WlProxy, _serial: u32, _t: u
     if state == 1 {
         c.mouse_down = true;
         c.had_press = true;
-        c.dirty = true;
     } else {
         c.mouse_down = false;
         if c.had_press {
@@ -384,7 +397,6 @@ unsafe extern "C" fn ptr_button(d: *mut c_void, _p: WlProxy, _serial: u32, _t: u
             let (x, y) = c.mouse;
             c.click = Some((x, y, true));
         }
-        c.dirty = true;
     }
 }
 unsafe extern "C" fn ptr_axis(_d: *mut c_void, _p: WlProxy, _t: u32, _a: u32, _v: i32) {}
@@ -406,7 +418,6 @@ unsafe extern "C" fn xtl_configure(d: *mut c_void, _t: WlProxy, w: i32, h: i32, 
         c.configure_w = w;
         c.configure_h = h;
         c.have_configure = true;
-        c.dirty = true;
     }
 }
 unsafe extern "C" fn xtl_close(d: *mut c_void, _t: WlProxy) {
@@ -521,8 +532,9 @@ pub fn open(win: &ZUiC, efficient: bool) -> Result<Option<(Box<WConn>, Gui)>, St
         g_comp: None, g_shm: None, g_seat: None, g_wm: None,
         closed: false, configure_w: 0, configure_h: 0, have_configure: false, configured: false,
         pending_serial: 0, have_serial: false,
-        click: None, had_press: false, dirty: true, buf_free: [true, true],
+        click: None, had_press: false, buf_free: [true, true],
         efficient, slot_img: [Vec::new(), Vec::new()], last_slot: usize::MAX,
+        frame_cb: ptr::null_mut(), frame_done: false,
         pool_fd: -1, mouse: (-1, -1), mouse_down: false, text: None,
     });
 
@@ -606,6 +618,21 @@ unsafe fn commit(c: &mut WConn, damage: &[Dmg]) {
     let buf = c.buffers[c.cur];
     if buf.is_null() { return; }
     c.last_slot = c.cur;
+    // request the presentation callback BEFORE this commit so it fires
+    // when this frame reaches the screen — the pump's pacing beat
+    if !c.frame_cb.is_null() {
+        unsafe { (c.f.proxy_destroy)(c.frame_cb) }; // stale pending callback; its beat is lost, wait_frame falls to timeout
+        c.frame_cb = ptr::null_mut();
+        c.frame_done = false;
+    }
+    c.frame_cb = unsafe {
+        (c.f.marshal_ctor)(c.surface, 3, c.f.i_callback, 1, c.f.i_callback as *const c_void) // wl_surface.frame
+    };
+    let fl = Box::new(FrameListener { done: frame_done_cb });
+    unsafe {
+        (c.f.add_listener)(c.frame_cb, &*fl as *const FrameListener as *const c_void, c as *mut WConn as *mut c_void);
+    }
+    std::mem::forget(fl);
     (c.f.marshal)(c.surface, 1, buf, 0, 0);       // attach
     for d in damage {
         (c.f.marshal)(c.surface, 2, d.0, d.1, d.2, d.3); // damage
@@ -633,9 +660,7 @@ pub fn render(c: &mut WConn, g: &mut Gui, root: *mut ZUiC) {
         }
     }
 
-    // always repaint: the frame pump calls render() every iteration and
-    // the user asked for max-fps output, not dirty-rect throttling
-    c.dirty = false;
+    // repaint every beat; the pixel diff decides what reaches the screen
     g.laid.clear();
     g.fb.fill(0xfff2f2f2);
     let engine: &dyn TextOut = match c.text.as_mut() {
@@ -681,8 +706,11 @@ fn efficient_upload(c: &mut WConn, g: &mut Gui, slot: usize, off: usize, w: usiz
         c.slot_img[slot] = vec![0; n];
     }
     let have_last = c.last_slot < 2 && c.slot_img[c.last_slot].len() == n;
+    // the slot being filled may BE the frame on screen (fast release);
+    // then "what changed" is one diff against its pre-copy shadow
+    let on_screen = have_last && slot == c.last_slot;
     let own = c.slot_img[slot].as_mut_ptr();
-    let other = if have_last { c.slot_img[c.last_slot].as_ptr() } else { ptr::null() };
+    let other = if have_last && !on_screen { c.slot_img[c.last_slot].as_ptr() } else { ptr::null() };
     let fb = g.fb.as_ptr();
     let dst0 = unsafe { c.shm_data.add(off) } as *mut u32;
     let mut dmg_rows: Vec<Vec<(u32, u32)>> = Vec::with_capacity(h);
@@ -692,34 +720,23 @@ fn efficient_upload(c: &mut WConn, g: &mut Gui, slot: usize, off: usize, w: usiz
             let row = std::slice::from_raw_parts(fb.add(y * w), w);
             let orow = std::slice::from_raw_parts_mut(own.add(y * w), w);
             let dst = dst0.add(y * w);
-            // spans that differ from this buffer's content → shm + shadow
-            let mut x = 0;
-            while x < w {
-                if row[x] != orow[x] {
-                    let x0 = x;
-                    while x < w && row[x] != orow[x] {
-                        x += 1;
-                    }
-                    ptr::copy_nonoverlapping(row[x0..x].as_ptr(), dst.add(x0), x - x0);
-                    orow[x0..x].copy_from_slice(&row[x0..x]);
-                } else {
-                    x += 1;
-                }
-            }
-            // spans that differ from the last committed frame → damage
-            if have_last {
-                let prev = std::slice::from_raw_parts(other.add(y * w), w);
-                let mut spans: Vec<(u32, u32)> = Vec::new();
+            let mut spans: Vec<(u32, u32)> = Vec::new();
+            if on_screen {
+                // one diff: fb vs the displayed frame. Each differing span
+                // is copied to shm, folded into the shadow, and damaged.
                 let mut x = 0;
                 while x < w {
-                    if row[x] != prev[x] {
+                    if row[x] != orow[x] {
                         let x0 = x;
-                        while x < w && row[x] != prev[x] {
+                        while x < w && row[x] != orow[x] {
                             x += 1;
                         }
+                        ptr::copy_nonoverlapping(row[x0..x].as_ptr(), dst.add(x0), x - x0);
+                        orow[x0..x].copy_from_slice(&row[x0..x]);
                         if let Some(l) = spans.last_mut() {
                             if (x0 as u32).saturating_sub(l.1) <= 8 {
                                 l.1 = x as u32;
+                                x += 1;
                                 continue;
                             }
                         }
@@ -728,8 +745,45 @@ fn efficient_upload(c: &mut WConn, g: &mut Gui, slot: usize, off: usize, w: usiz
                         x += 1;
                     }
                 }
-                dmg_rows.push(spans);
+            } else {
+                // spans that differ from this buffer's content → shm + shadow
+                let mut x = 0;
+                while x < w {
+                    if row[x] != orow[x] {
+                        let x0 = x;
+                        while x < w && row[x] != orow[x] {
+                            x += 1;
+                        }
+                        ptr::copy_nonoverlapping(row[x0..x].as_ptr(), dst.add(x0), x - x0);
+                        orow[x0..x].copy_from_slice(&row[x0..x]);
+                    } else {
+                        x += 1;
+                    }
+                }
+                // spans that differ from the last committed frame → damage
+                if have_last {
+                    let prev = std::slice::from_raw_parts(other.add(y * w), w);
+                    let mut x = 0;
+                    while x < w {
+                        if row[x] != prev[x] {
+                            let x0 = x;
+                            while x < w && row[x] != prev[x] {
+                                x += 1;
+                            }
+                            if let Some(l) = spans.last_mut() {
+                                if (x0 as u32).saturating_sub(l.1) <= 8 {
+                                    l.1 = x as u32;
+                                    continue;
+                                }
+                            }
+                            spans.push((x0 as u32, x as u32));
+                        } else {
+                            x += 1;
+                        }
+                    }
+                }
             }
+            dmg_rows.push(spans);
         }
     }
 
@@ -758,6 +812,11 @@ fn efficient_upload(c: &mut WConn, g: &mut Gui, slot: usize, off: usize, w: usiz
             damage.clear();
             damage.push((0, 0, w as i32, h as i32));
         }
+    }
+
+    // identical to the last committed frame → nothing to redraw at all
+    if have_last && damage.is_empty() {
+        return;
     }
 
     c.buf_free[slot] = false;
@@ -812,7 +871,6 @@ pub fn events(c: &mut WConn, g: &mut Gui) -> PumpResult {
     let hov = super::hit_test(g, g.mouse.0, g.mouse.1);
     if hov != g.hover {
         g.hover = hov;
-        c.dirty = true;
     }
     let mut clicked = None;
     if let Some((x, y, pressed)) = c.click.take() {
@@ -829,6 +887,39 @@ pub fn events(c: &mut WConn, g: &mut Gui) -> PumpResult {
         }
     }
     PumpResult::Events(clicked)
+}
+
+/// frameRate auto (§16.2): block until the last commit's frame callback
+/// fires — the display's actual frame production — or until input arrives
+/// (input wakes early so clicks never wait a beat), or until timeout_ms.
+pub fn wait_frame(c: &mut WConn, timeout_ms: u64) {
+    let deadline = std::time::Instant::now() + std::time::Duration::from_millis(timeout_ms);
+    loop {
+        let mut saw_event = false;
+        while unsafe { (c.f.dispatch_pending)(c.dpy) } > 0 {
+            saw_event = true;
+            if c.closed { return; }
+        }
+        if c.frame_done {
+            c.frame_done = false;
+            return;
+        }
+        if saw_event || c.closed { return; } // input or other event: let the pump act on it
+        let now = std::time::Instant::now();
+        if now >= deadline { return; }
+        let remain = (deadline - now).as_millis().min(i32::MAX as u128) as i32;
+        let fd = unsafe { (c.f.get_fd)(c.dpy) };
+        let mut pfd = [PollFd { fd, events: POLLIN, revents: 0 }];
+        let r = unsafe { poll(pfd.as_mut_ptr(), 1, remain) };
+        if r < 0 { return; } // signal or fd error: fall through to the pump
+        if r > 0 {
+            if pfd[0].revents & POLLNVAL != 0 { return; }
+            if unsafe { (c.f.prepare_read)(c.dpy) } == 0 {
+                let _ = unsafe { (c.f.read_events)(c.dpy) };
+            }
+            // else: events queued between poll and prepare — loop, dispatch_pending drains them
+        }
+    }
 }
 
 /* ================= freetype text engine ================= */
