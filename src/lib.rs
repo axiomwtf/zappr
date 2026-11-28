@@ -158,6 +158,13 @@ fn parse_color(s: &str) -> u32 {
             return v;
         }
     }
+    if h.len() == 3 {
+        // #rgb → expand each digit
+        if let Ok(v) = u32::from_str_radix(h, 16) {
+            let (r, g, b) = ((v >> 8) & 0xf, (v >> 4) & 0xf, v & 0xf);
+            return (r << 20) | (r << 16) | (g << 12) | (g << 8) | (b << 4) | b;
+        }
+    }
     match s.trim().to_lowercase().as_str() {
         "black" => 0x000000,
         "white" => 0xffffff,
@@ -170,6 +177,14 @@ fn parse_color(s: &str) -> u32 {
         "yellow" => 0xcccc33,
         _ => 0x202020,
     }
+}
+
+/// lighten (f > 1) or darken (f < 1) an 0xRRGGBB color — hover/press
+/// states derive from the element's own background instead of
+/// hardcoded grays, so themed buttons keep their identity
+fn shade(c: u32, f: f64) -> u32 {
+    let ch = |v: u32| ((v as f64 * f).round() as u32).min(255);
+    (ch((c >> 16) & 255) << 16) | (ch((c >> 8) & 255) << 8) | ch(c & 255)
 }
 
 fn color_of(u: &ZUiC, name: &str, dflt: u32) -> u32 {
@@ -234,6 +249,16 @@ pub fn hit_test(g: &Gui, x: i32, y: i32) -> Option<*mut ZUiC> {
         }
     }
     None
+}
+
+/// does the element have click handlers? → hand cursor (§16: arrow
+/// everywhere else). Shared by the wayland and web backends.
+pub(crate) unsafe fn zui_clickable(el: *mut ZUiC) -> bool {
+    if el.is_null() {
+        return false;
+    }
+    let h = unsafe { &(*el).handlers };
+    h.tag == Z_LIST && !unsafe { h.u.vec.is_null() } && unsafe { (*h.u.vec).n > 0 }
 }
 
 /// efficientRedraw (§16.2): diff two frames into damage rects
@@ -302,8 +327,9 @@ pub trait TextOut {
     fn external(&self) -> bool { false }
     fn line_h(&self, px: i32) -> i32 { px + px / 3 }
     fn measure(&self, fam: &str, px: i32, s: &str) -> (i32, i32);
-    /// draw all recorded TextOps (external engines only)
-    fn blit(&self, _g: &mut Gui) {}
+    /// draw all recorded TextOps (external engines only); returns the
+    /// rects painted, for backends whose text lives outside the fb (GDI)
+    fn blit(&self, _g: &mut Gui) -> Vec<(u32, u32, u32, u32)> { Vec::new() }
 }
 
 pub struct BitmapText;
@@ -331,12 +357,18 @@ fn baseline_y(r: Rect, th: i32, px: i32) -> i32 {
 fn layout(g: &mut Gui, u: *mut ZUiC, x: i32, y: i32, w: i32, t: &dyn TextOut) -> i32 {
     let uref = unsafe { &*u };
     let kind = kind_of(uref);
+    let is_win = kind == "window";
+    let is_row = kind == "row";
     let pad = prop_i64(uref, "padding", 8) as i32;
-    let eh = prop_i64(uref, "height", -1);
+    let gap = prop_i64(uref, "gap", 4) as i32;
+    // the window's width/height props are its native window size, not a
+    // layout constraint — the web window fills the framebuffer, and a
+    // width clamp here painted the background short (black side-bar)
+    let eh = if is_win { -1 } else { prop_i64(uref, "height", -1) };
+    let ew = if is_win { -1 } else { prop_i64(uref, "width", -1) };
     let (_fam, px) = font_req(uref, &kind);
     let lh = t.line_h(px);
     let has_text = ["text", "value", "placeholder"].iter().any(|p| prop_str(uref, p).is_some());
-    let is_win = kind == "window";
 
     let mut self_h = if is_win {
         pad
@@ -351,18 +383,54 @@ fn layout(g: &mut Gui, u: *mut ZUiC, x: i32, y: i32, w: i32, t: &dyn TextOut) ->
     };
     if eh >= 0 { self_h = eh as i32; }
     self_h = self_h.max(0);
+    let w = if ew >= 0 { (ew as i32).min(w) } else { w };
 
+    // remember where this element's Laid sits — containers back-patch
+    // their rect height once the children are measured
+    let self_idx = g.laid.len();
     g.laid.push(Laid { el: u, r: Rect { x, y, w, h: self_h } });
 
     if uref.cn == 0 { return self_h; }
-    let mut cy = if is_win { y + pad } else { y + self_h + 4 };
     let inner_w = (w - 2 * pad).max(20);
+    if is_row {
+        // horizontal stack: children with a `width` prop keep it, the
+        // rest share what's left equally; height = tallest child + pad
+        let mut widths = Vec::with_capacity(uref.cn as usize);
+        let mut flex = 0i32;
+        let mut fixed = 0i32;
+        for i in 0..uref.cn {
+            let c = unsafe { *uref.ch.add(i) };
+            let cw = prop_i64(unsafe { &*c }, "width", -1);
+            if cw >= 0 { widths.push(cw as i32); fixed += cw as i32; }
+            else { widths.push(-1); flex += 1; }
+        }
+        let share = if flex > 0 {
+            ((inner_w - fixed - gap * (uref.cn.max(1) as i32 - 1)).max(20)) / flex
+        } else {
+            0
+        };
+        for wv in widths.iter_mut() { if *wv < 0 { *wv = share; } }
+        let mut cx = x + pad;
+        let mut max_h = 0i32;
+        for (i, cw) in widths.iter().enumerate() {
+            let c = unsafe { *uref.ch.add(i) };
+            let chh = layout(g, c, cx, y + pad, *cw, t);
+            max_h = max_h.max(chh);
+            cx += cw + gap;
+        }
+        let total = max_h + 2 * pad;
+        g.laid[self_idx].r.h = total.max(self_h);
+        return total.max(self_h);
+    }
+    let mut cy = if is_win { y + pad } else { y + self_h + gap };
     for i in 0..uref.cn {
         let c = unsafe { *uref.ch.add(i) };
         let ch = layout(g, c, x + pad, cy, inner_w, t);
-        cy += ch + 4;
+        cy += ch + gap;
     }
-    (cy - y - 4 + pad).max(self_h)
+    let total = (cy - y - gap + pad).max(self_h);
+    g.laid[self_idx].r.h = total;
+    total
 }
 
 /* ---------- paint ---------- */
@@ -374,9 +442,65 @@ fn paint_px(g: &mut Gui, x: i32, y: i32, c: u32) {
 fn paint_rect(g: &mut Gui, r: Rect, c: u32) {
     for y in r.y..r.y + r.h { for x in r.x..r.x + r.w { paint_px(g, x, y, c); } }
 }
-fn paint_border(g: &mut Gui, r: Rect, c: u32) {
-    for x in r.x..r.x + r.w { paint_px(g, x, r.y, c); paint_px(g, x, r.y + r.h - 1, c); }
-    for y in r.y..r.y + r.h { paint_px(g, r.x, y, c); paint_px(g, r.x + r.w - 1, y, c); }
+
+/// is (x, y) inside the rounded rect r with corner radius rad?
+fn round_inside(x: i32, y: i32, r: Rect, rad: i32) -> bool {
+    if rad <= 0 { return true; }
+    let dx = if x < r.x + rad { r.x + rad - x }
+        else if x >= r.x + r.w - rad { x - (r.x + r.w - 1 - rad) }
+        else { return true; };
+    let dy = if y < r.y + rad { r.y + rad - y }
+        else if y >= r.y + r.h - rad { y - (r.y + r.h - 1 - rad) }
+        else { return true; };
+    (dx * dx + dy * dy) <= (rad * rad)
+}
+
+/// rounded filled rect — the box primitive for cards, buttons, inputs
+fn paint_round_rect(g: &mut Gui, r: Rect, c: u32, rad: i32) {
+    let rad = rad.min(r.w / 2).min(r.h / 2).max(0);
+    for y in r.y..r.y + r.h {
+        for x in r.x..r.x + r.w {
+            if round_inside(x, y, r, rad) {
+                paint_px(g, x, y, c);
+            }
+        }
+    }
+}
+
+/// rounded border stroke, `bw` px thick, clipped to the rounding
+fn paint_round_border(g: &mut Gui, r: Rect, c: u32, rad: i32, bw: i32) {
+    let rad = rad.min(r.w / 2).min(r.h / 2).max(0);
+    for y in r.y..r.y + r.h {
+        for x in r.x..r.x + r.w {
+            let edge = x < r.x + bw || x >= r.x + r.w - bw || y < r.y + bw || y >= r.y + r.h - bw;
+            if edge && round_inside(x, y, r, rad) {
+                paint_px(g, x, y, c);
+            }
+        }
+    }
+}
+
+/// dot lattice over a filled surface — the 1-bit tone replacement:
+/// where a flat design would use grey, this paints dots. `pitch` is
+/// the lattice spacing, dots are small filled circles.
+fn paint_dots(g: &mut Gui, r: Rect, c: u32, pitch: i32, dot_r: i32) {
+    if pitch <= 0 { return; }
+    let r2 = dot_r * dot_r;
+    let mut y = r.y + pitch / 2;
+    while y < r.y + r.h {
+        let mut x = r.x + pitch / 2;
+        while x < r.x + r.w {
+            for dy in -dot_r..=dot_r {
+                for dx in -dot_r..=dot_r {
+                    if dx * dx + dy * dy <= r2 {
+                        paint_px(g, x + dx, y + dy, c);
+                    }
+                }
+            }
+            x += pitch;
+        }
+        y += pitch;
+    }
 }
 fn draw_text(g: &mut Gui, x: i32, y: i32, s: &str, c: u32, scale: usize) {
     let mut cx = x;
@@ -401,44 +525,79 @@ fn draw_text(g: &mut Gui, x: i32, y: i32, s: &str, c: u32, scale: usize) {
 
 fn paint(g: &mut Gui, u: &ZUiC, r: Rect, t: &dyn TextOut) {
     let kind = kind_of(u);
+    let rad = prop_i64(u, "radius", 0) as i32;
+    let bw = prop_i64(u, "border", 0) as i32;
+    let bc = color_of(u, "borderColor", 0x000000);
     let in_rect = g.mouse.0 >= r.x && g.mouse.0 < r.x + r.w && g.mouse.1 >= r.y && g.mouse.1 < r.y + r.h;
     match kind.as_str() {
         "window" => {
-            paint_rect(g, r, color_of(u, "background", 0xf2f2f2));
+            paint_round_rect(g, r, color_of(u, "background", 0xf2f2f2), rad);
+            if prop_i64(u, "dots", 0) != 0 {
+                paint_dots(g, r, color_of(u, "dotColor", 0xffffff),
+                           prop_i64(u, "dotPitch", 14) as i32,
+                           prop_i64(u, "dotSize", 2) as i32);
+            }
         }
         "text" | "label" | "heading" => {
             if let Some(txt) = prop_str(u, "text") {
                 let (fam, px) = font_req(u, &kind);
                 let col = color_of(u, "color", 0x1a1a1a);
-                emit_text(g, t, r.x + 4, r.y + 4, &txt, col, &fam, px, r);
+                let (tw, _) = t.measure(&fam, px, &txt);
+                let x = match prop_str(u, "align").as_deref() {
+                    Some("center") => r.x + (r.w - tw) / 2,
+                    Some("right") => r.x + r.w - tw - 4,
+                    _ => r.x + 4,
+                };
+                emit_text(g, t, x, r.y + 4, &txt, col, &fam, px, r);
             }
         }
         "button" => {
-            let bg = if in_rect && g.mouse_down { 0x9a9a9a }
-                else if in_rect { 0xd8d8d8 }
-                else { color_of(u, "background", 0xe4e4e4) };
-            paint_rect(g, r, bg);
-            paint_border(g, r, if in_rect { 0x555555 } else { 0x999999 });
+            let base = color_of(u, "background", 0xe4e4e4);
+            let txt_col = color_of(u, "color", 0x1a1a1a);
+            // invert on hover: swap surface and ink (the 1-bit hover)
+            let inv = prop_i64(u, "invert", 0) != 0;
+            let (bg, fg) = if in_rect && inv {
+                (txt_col, base)
+            } else if in_rect && g.mouse_down {
+                (shade(base, 0.8), txt_col)
+            } else if in_rect {
+                (shade(base, 1.12), txt_col)
+            } else {
+                (base, txt_col)
+            };
+            paint_round_rect(g, r, bg, rad.max(6));
+            if bw > 0 {
+                paint_round_border(g, r, bc, rad.max(6), bw);
+            } else {
+                paint_round_border(g, r, shade(base, 0.7), rad.max(6), 1);
+            }
             if let Some(txt) = prop_str(u, "text") {
                 let (fam, px) = font_req(u, &kind);
                 let (tw, _) = t.measure(&fam, px, &txt);
-                let col = 0x1a1a1a;
-                emit_text(g, t, r.x + (r.w - tw) / 2, r.y + 4, &txt, col, &fam, px, r);
+                emit_text(g, t, r.x + (r.w - tw) / 2, r.y + 4, &txt, fg, &fam, px, r);
             }
         }
         "input" => {
-            paint_rect(g, r, color_of(u, "background", 0xffffff));
-            paint_border(g, r, 0xaaaaaa);
+            paint_round_rect(g, r, color_of(u, "background", 0xffffff), rad.max(6));
+            paint_round_border(g, r, if bw > 0 { bc } else { 0xaaaaaa }, rad.max(6),
+                               if bw > 0 { bw } else { 1 });
             let val = prop_str(u, "value").or_else(|| prop_str(u, "text"))
                 .or_else(|| prop_str(u, "placeholder")).unwrap_or_default();
             let has = prop_str(u, "value").is_some() || prop_str(u, "text").is_some();
             let (fam, px) = font_req(u, &kind);
-            let col = if has { 0x1a1a1a } else { 0x999999 };
+            let col = if has { color_of(u, "color", 0x1a1a1a) } else { 0x999999 };
             emit_text(g, t, r.x + 6, r.y + 4, &val, col, &fam, px, r);
         }
         _ => {
-            let bg = color_of(u, "background", 0xffffff);
-            if bg != 0 { paint_rect(g, r, bg); }
+            // containers/passthrough kinds: transparent unless themed
+            let bg = color_of(u, "background", 0);
+            if bg != 0 { paint_round_rect(g, r, bg, rad); }
+            if prop_i64(u, "dots", 0) != 0 {
+                paint_dots(g, r, color_of(u, "dotColor", 0xffffff),
+                           prop_i64(u, "dotPitch", 14) as i32,
+                           prop_i64(u, "dotSize", 2) as i32);
+            }
+            if bw > 0 { paint_round_border(g, r, bc, rad, bw); }
         }
     }
 }
@@ -466,6 +625,8 @@ impl DirtyClear for ZUiC {
     fn dirty_flag_clear(&mut self) {}
 }
 
+#[cfg(target_os = "wasi")]
+mod guifont;
 #[cfg(unix)]
 mod wayland;
 #[cfg(target_os = "windows")]
@@ -481,6 +642,12 @@ fn layout_paint(g: &mut Gui, root: *mut ZUiC, t: &dyn TextOut) {
     g.laid.clear();
     let w = g.fb_w as i32;
     layout(g, root, 0, 0, w, t);
+    // the root window spans the whole framebuffer: its background fills
+    // the window while content stacks from the top — otherwise the area
+    // below the last element stays unpainted (black)
+    if !g.laid.is_empty() && kind_of(unsafe { &*g.laid[0].el }) == "window" {
+        g.laid[0].r.h = g.fb_h as i32;
+    }
     let laid = core::mem::take(&mut g.laid);
     for l in &laid {
         let el = unsafe { &*l.el };

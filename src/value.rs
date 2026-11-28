@@ -70,8 +70,19 @@ impl TypeRepr {
 #[derive(Debug, Clone)]
 pub enum Value {
     Int(i128),
+    /// `int` grown past 128 bits (§7.1): arbitrary precision, promoted
+    /// transparently when small-path arithmetic overflows
+    BigInt(Arc<BigInt>),
     Float(f64),
     Str(Arc<Mutex<String>>),
+    /// `&str` (§7.2): a zero-copy borrowed slice of an owned string —
+    /// char-based start/len into the shared backing storage. Reads
+    /// (display, len, compare) pass through; mutation is an error.
+    StrSlice {
+        s: Arc<Mutex<String>>,
+        start: usize,
+        len: usize,
+    },
     Bool(bool),
     /// unnamed tuple — also serves as list element storage via List
     Tuple(Arc<Mutex<Vec<Value>>>),
@@ -265,12 +276,40 @@ impl Value {
         Value::Str(Arc::new(Mutex::new(s.into())))
     }
 
+    /// Read a borrowed `&str` slice's content (§7.2). A slice whose
+    /// backing storage shrank below its window clamps to what remains —
+    /// reads never panic. None on non-slice values.
+    pub fn str_view(&self) -> Option<String> {
+        if let Value::StrSlice { s, start, len } = self {
+            let g = s.lock().unwrap();
+            let chars: Vec<char> = g.chars().collect();
+            let st = (*start).min(chars.len());
+            let en = (*start + *len).min(chars.len());
+            Some(chars[st..en].iter().collect())
+        } else {
+            None
+        }
+    }
+
+    /// Read-through content as String — owned strings copy, `&str`
+    /// slices read their window (§7.2).
+    pub fn as_str_view(&self) -> String {
+        self.str_view().unwrap_or_else(|| self.display())
+    }
+
+    /// An owned str or a borrowed &str slice (§7.2).
+    pub fn is_str_like(&self) -> bool {
+        matches!(self, Value::Str(_) | Value::StrSlice { .. })
+    }
+
     pub fn truthy(&self) -> bool {
         match self {
             Value::Bool(b) => *b,
             Value::Int(i) => *i != 0,
+            Value::BigInt(b) => !b.is_zero(),
             Value::Float(f) => *f != 0.0,
             Value::Str(s) => !s.lock().unwrap().is_empty(),
+            Value::StrSlice { .. } => self.str_view().map(|t| !t.is_empty()).unwrap_or(false),
             Value::List(l) => !l.lock().unwrap().is_empty(),
             Value::Map(m) => !m.lock().unwrap().is_empty(),
             Value::Tuple(t) => !t.lock().unwrap().is_empty(),
@@ -288,9 +327,10 @@ impl Value {
 
     pub fn type_repr(&self) -> TypeRepr {
         match self {
-            Value::Int(_) => TypeRepr::Int,
+            Value::Int(_) | Value::BigInt(_) => TypeRepr::Int,
             Value::Float(_) => TypeRepr::Float,
             Value::Str(_) => TypeRepr::Str,
+            Value::StrSlice { .. } => TypeRepr::Ref(Box::new(TypeRepr::Str)),
             Value::Bool(_) => TypeRepr::Bool,
             Value::Tuple(t) => TypeRepr::Tuple(
                 // homogeneous unknown — element types aren't tracked; Any per slot
@@ -353,7 +393,7 @@ impl Value {
     pub fn satisfies(&self, expected: &TypeRepr) -> bool {        match expected {
             TypeRepr::Any => true,
             TypeRepr::Null => matches!(self, Value::Nothing),
-            TypeRepr::Int => matches!(self, Value::Int(_)),
+            TypeRepr::Int => matches!(self, Value::Int(_) | Value::BigInt(_)),
             TypeRepr::Float => matches!(self, Value::Float(_) | Value::Int(_)),
             TypeRepr::Str => matches!(self, Value::Str(_)),
             TypeRepr::Bool => matches!(self, Value::Bool(_)),
@@ -409,7 +449,11 @@ impl Value {
             TypeRepr::Optional(inner) => {
                 matches!(self, Value::Nothing) || self.satisfies(inner)
             }
-            TypeRepr::Ref(inner) => self.satisfies(inner),
+            // &str is its own type (§7.2): only a borrowed slice satisfies
+            // it — an owned str must be borrowed explicitly
+            TypeRepr::Ref(inner) => {
+                matches!(self, Value::StrSlice { .. }) && inner.name() == "str"
+            }
             TypeRepr::Channel(_) => matches!(self, Value::Channel(_)),
         }
     }
@@ -417,6 +461,7 @@ impl Value {
     pub fn display(&self) -> String {
         match self {
             Value::Int(i) => i.to_string(),
+            Value::BigInt(b) => b.to_string_dec(),
             Value::Float(f) => {
                 if f.fract() == 0.0 {
                     format!("{f:.1}")
@@ -425,6 +470,7 @@ impl Value {
                 }
             }
             Value::Str(s) => s.lock().unwrap().clone(),
+            Value::StrSlice { .. } => self.as_str_view(),
             Value::Bool(b) => b.to_string(),
             Value::Tuple(t) => {
                 let inner = t
@@ -528,11 +574,24 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
             None => matches!(a, Value::Nothing),
         },
         (Value::Int(x), Value::Int(y)) => x == y,
+        (Value::BigInt(x), Value::BigInt(y)) => x.cmp(y) == std::cmp::Ordering::Equal,
+        (Value::Int(x), Value::BigInt(y)) | (Value::BigInt(y), Value::Int(x)) => {
+            y.to_i128() == Some(*x)
+        }
         (Value::Int(x), Value::Float(y)) | (Value::Float(y), Value::Int(x)) => {
             (*x as f64) == *y
         }
+        (Value::BigInt(x), Value::Float(y)) | (Value::Float(y), Value::BigInt(x)) => {
+            x.as_f64() == *y
+        }
         (Value::Float(x), Value::Float(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => *x.lock().unwrap() == *y.lock().unwrap(),
+        (Value::Str(_), Value::StrSlice { .. }) | (Value::StrSlice { .. }, Value::Str(_)) => {
+            a.as_str_view() == b.as_str_view()
+        }
+        (Value::StrSlice { .. }, Value::StrSlice { .. }) => {
+            a.as_str_view() == b.as_str_view()
+        }
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Nothing, Value::Nothing) => true,
         (Value::Type(x), Value::Type(y)) => x == y,
@@ -563,23 +622,510 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
 pub fn as_num(v: &Value) -> Option<Num> {
     match v {
         Value::Int(i) => Some(Num::Int(*i)),
+        Value::BigInt(b) => Some(Num::Big(b.clone())),
         Value::Float(f) => Some(Num::Float(*f)),
         _ => None,
     }
 }
 
-#[derive(Debug, Clone, Copy)]
+#[derive(Debug, Clone)]
 pub enum Num {
     Int(i128),
+    Big(Arc<BigInt>),
     Float(f64),
 }
 
 impl Num {
-    pub fn as_f64(self) -> f64 {
+    /// Num back into a runtime value — the growable-int side of `as_num`.
+    pub fn to_value(self) -> Value {
         match self {
-            Num::Int(i) => i as f64,
-            Num::Float(f) => f,
+            Num::Int(i) => Value::Int(i),
+            Num::Big(b) => Value::BigInt(b),
+            Num::Float(f) => Value::Float(f),
         }
+    }
+
+    pub fn as_f64(&self) -> f64 {
+        match self {
+            Num::Int(i) => *i as f64,
+            Num::Big(b) => b.as_f64(),
+            Num::Float(f) => *f,
+        }
+    }
+
+    pub fn is_int(&self) -> bool {
+        matches!(self, Num::Int(_) | Num::Big(_))
+    }
+
+    /// §7.1 growable int arithmetic: small path until i128 overflows,
+    /// then a heap bigint. Never overflows, never wraps.
+    pub fn add(self, other: Num) -> Num {
+        match (self, other) {
+            (Num::Int(a), Num::Int(b)) => match a.checked_add(b) {
+                Some(v) => Num::Int(v),
+                None => Num::Big(Arc::new(BigInt::from(a).add(&BigInt::from(b)))),
+            },
+            (Num::Big(a), Num::Big(b)) => Num::Big(Arc::new(a.add(&b))),
+            (Num::Big(a), Num::Int(b)) | (Num::Int(b), Num::Big(a)) => {
+                Num::Big(Arc::new(a.add(&BigInt::from(b))))
+            }
+            (a, b) => Num::Float(a.as_f64() + b.as_f64()),
+        }
+    }
+
+    pub fn sub(self, other: Num) -> Num {
+        match (self, other) {
+            (Num::Int(a), Num::Int(b)) => match a.checked_sub(b) {
+                Some(v) => Num::Int(v),
+                None => Num::Big(Arc::new(BigInt::from(a).sub(&BigInt::from(b)))),
+            },
+            (Num::Big(a), Num::Big(b)) => Num::Big(Arc::new(a.sub(&b))),
+            (Num::Big(a), Num::Int(b)) => Num::Big(Arc::new(a.sub(&BigInt::from(b)))),
+            (Num::Int(b), Num::Big(a)) => Num::Big(Arc::new(BigInt::from(b).sub(&a))),
+            (a, b) => Num::Float(a.as_f64() - b.as_f64()),
+        }
+    }
+
+    pub fn mul(self, other: Num) -> Num {
+        match (self, other) {
+            (Num::Int(a), Num::Int(b)) => match a.checked_mul(b) {
+                Some(v) => Num::Int(v),
+                None => Num::Big(Arc::new(BigInt::from(a).mul(&BigInt::from(b)))),
+            },
+            (Num::Big(a), Num::Big(b)) => Num::Big(Arc::new(a.mul(&b))),
+            (Num::Big(a), Num::Int(b)) | (Num::Int(b), Num::Big(a)) => {
+                Num::Big(Arc::new(a.mul(&BigInt::from(b))))
+            }
+            (a, b) => Num::Float(a.as_f64() * b.as_f64()),
+        }
+    }
+
+    /// None = division by zero (the caller reports it).
+    pub fn div(self, other: Num) -> Option<Num> {
+        match (self, other) {
+            (Num::Int(a), Num::Int(b)) => {
+                if b == 0 {
+                    return None;
+                }
+                match a.checked_div(b) {
+                    Some(v) => Some(Num::Int(v)),
+                    None => Some(Num::Big(Arc::new(BigInt::from(a).div(&BigInt::from(b))?))),
+                }
+            }
+            (Num::Big(a), Num::Big(b)) => Some(Num::Big(Arc::new(a.div(&b)?))),
+            (Num::Big(a), Num::Int(b)) => Some(Num::Big(Arc::new(a.div(&BigInt::from(b))?))),
+            (Num::Int(a), Num::Big(b)) => Some(Num::Big(Arc::new(BigInt::from(a).div(&b)?))),
+            (a, b) => {
+                let x = b.as_f64();
+                if x == 0.0 {
+                    return None;
+                }
+                Some(Num::Float(a.as_f64() / x))
+            }
+        }
+    }
+
+    /// None = modulo by zero.
+    pub fn rem(self, other: Num) -> Option<Num> {
+        match (self, other) {
+            (Num::Int(a), Num::Int(b)) => {
+                if b == 0 {
+                    return None;
+                }
+                Some(Num::Int(a % b))
+            }
+            (Num::Big(a), Num::Big(b)) => Some(Num::Big(Arc::new(a.rem(&b)?))),
+            (Num::Big(a), Num::Int(b)) => Some(Num::Big(Arc::new(a.rem(&BigInt::from(b))?))),
+            (Num::Int(a), Num::Big(b)) => Some(Num::Big(Arc::new(BigInt::from(a).rem(&b)?))),
+            (a, b) => {
+                let x = b.as_f64();
+                if x == 0.0 {
+                    return None;
+                }
+                Some(Num::Float(a.as_f64() % x))
+            }
+        }
+    }
+
+    /// Three-way compare across int/big/float.
+    pub fn cmp_num(&self, other: &Num) -> Option<std::cmp::Ordering> {
+        match (self, other) {
+            (Num::Int(a), Num::Int(b)) => Some(a.cmp(b)),
+            (Num::Big(a), Num::Big(b)) => Some(a.cmp(b)),
+            (Num::Big(a), Num::Int(b)) => Some(a.cmp(&BigInt::from(*b))),
+            (Num::Int(a), Num::Big(b)) => Some(BigInt::from(*a).cmp(&b)),
+            _ => self
+                .as_f64()
+                .partial_cmp(&other.as_f64())
+                .filter(|_| !(matches!(self, Num::Float(f) if f.is_nan()) || matches!(other, Num::Float(f) if f.is_nan()))),
+        }
+    }
+}
+
+// ---------- arbitrary-precision integer (§7.1 growable int) ----------
+
+/// Sign-magnitude bigint, u32 limbs little-endian, no trailing zero limbs.
+#[derive(Debug, Clone)]
+pub struct BigInt {
+    neg: bool,
+    mag: Vec<u32>,
+}
+
+impl BigInt {
+    pub fn from_i128(v: i128) -> BigInt {
+        if v == 0 {
+            return BigInt { neg: false, mag: vec![] };
+        }
+        let neg = v < 0;
+        let u = v.unsigned_abs();
+        let mut mag = vec![
+            u as u32,
+            (u >> 32) as u32,
+            (u >> 64) as u32,
+            (u >> 96) as u32,
+        ];
+        while mag.last() == Some(&0) {
+            mag.pop();
+        }
+        BigInt { neg, mag }
+    }
+
+    /// Decimal parse, full precision — a literal too big for i128 still
+    /// lands exactly (§7.1).
+    pub fn from_dec(s: &str) -> Option<BigInt> {
+        let (neg, digits) = match s.strip_prefix('-') {
+            Some(r) => (true, r),
+            None => (false, s.strip_prefix('+').unwrap_or(s)),
+        };
+        if digits.is_empty() || !digits.bytes().all(|c| c.is_ascii_digit()) {
+            return None;
+        }
+        let mut mag: Vec<u32> = vec![];
+        for chunk in digits.as_bytes().chunks(9) {
+            // multiply by 10^k and add the chunk — base 1e9 limbs
+            let mut m: u64 = 0;
+            for &c in chunk {
+                m = m * 10 + (c - b'0') as u64;
+            }
+            let scale = 10u64.pow(chunk.len() as u32);
+            // mag = mag * scale + m
+            let mut carry: u64 = m;
+            for limb in mag.iter_mut() {
+                let prod = (*limb as u64) * scale + carry;
+                *limb = prod as u32;
+                carry = prod >> 32;
+            }
+            while carry > 0 {
+                mag.push(carry as u32);
+                carry >>= 32;
+            }
+        }
+        while mag.last() == Some(&0) {
+            mag.pop();
+        }
+        if mag.is_empty() {
+            return Some(BigInt { neg: false, mag });
+        }
+        Some(BigInt { neg: neg && !mag.is_empty(), mag })
+    }
+
+    pub fn is_zero(&self) -> bool {
+        self.mag.is_empty()
+    }
+
+    pub fn abs(&self) -> BigInt {
+        BigInt {
+            neg: false,
+            mag: self.mag.clone(),
+        }
+    }
+
+    pub fn to_i128(&self) -> Option<i128> {
+        if self.mag.len() > 4 {
+            return None;
+        }
+        let mut u: u128 = 0;
+        for (i, limb) in self.mag.iter().enumerate() {
+            u |= (*limb as u128) << (32 * i);
+        }
+        if self.neg {
+            if u > (i128::MAX as u128) + 1 {
+                return None;
+            }
+            Some((u as i128).wrapping_neg())
+        } else {
+            if u > i128::MAX as u128 {
+                return None;
+            }
+            Some(u as i128)
+        }
+    }
+
+    /// Approximate f64 — top 53 bits of the magnitude.
+    pub fn as_f64(&self) -> f64 {
+        if self.mag.is_empty() {
+            return 0.0;
+        }
+        let top = *self.mag.last().unwrap() as f64;
+        let shift = (self.mag.len() - 1) as i32 * 32;
+        let mut v = top * 2f64.powi(shift);
+        if self.mag.len() >= 2 {
+            v += (self.mag[self.mag.len() - 2] as f64) * 2f64.powi(shift - 32);
+        }
+        if self.neg {
+            -v
+        } else {
+            v
+        }
+    }
+
+    pub fn to_string_dec(&self) -> String {
+        if self.mag.is_empty() {
+            return "0".into();
+        }
+        // repeated division by 1e9, base-1e9 decimal limbs
+        let mut limbs = self.mag.clone();
+        let mut parts: Vec<u64> = Vec::new();
+        while !limbs.is_empty() {
+            let mut rem: u64 = 0;
+            for limb in limbs.iter_mut().rev() {
+                let cur = (rem << 32) | (*limb as u64);
+                *limb = (cur / 1_000_000_000) as u32;
+                rem = cur % 1_000_000_000;
+            }
+            while limbs.last() == Some(&0) {
+                limbs.pop();
+            }
+            parts.push(rem);
+        }
+        let mut s = String::new();
+        if self.neg {
+            s.push('-');
+        }
+        s.push_str(&parts.pop().unwrap().to_string());
+        while let Some(p) = parts.pop() {
+            s.push_str(&format!("{p:09}"));
+        }
+        s
+    }
+
+    fn cmp_mag(a: &[u32], b: &[u32]) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        if a.len() != b.len() {
+            return a.len().cmp(&b.len());
+        }
+        for i in (0..a.len()).rev() {
+            if a[i] != b[i] {
+                return a[i].cmp(&b[i]);
+            }
+        }
+        Ordering::Equal
+    }
+
+    fn add_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
+        let (long, short) = if a.len() >= b.len() { (a, b) } else { (b, a) };
+        let mut out = Vec::with_capacity(long.len() + 1);
+        let mut carry: u64 = 0;
+        for i in 0..long.len() {
+            let s = long[i] as u64 + short.get(i).copied().unwrap_or(0) as u64 + carry;
+            out.push(s as u32);
+            carry = s >> 32;
+        }
+        if carry > 0 {
+            out.push(carry as u32);
+        }
+        out
+    }
+
+    /// a - b, requires |a| >= |b|
+    fn sub_mag(a: &[u32], b: &[u32]) -> Vec<u32> {
+        let mut out = Vec::with_capacity(a.len());
+        let mut borrow: i64 = 0;
+        for i in 0..a.len() {
+            let mut cur = a[i] as i64 - b.get(i).copied().unwrap_or(0) as i64 - borrow;
+            if cur < 0 {
+                cur += 1 << 32;
+                borrow = 1;
+            } else {
+                borrow = 0;
+            }
+            out.push(cur as u32);
+        }
+        while out.last() == Some(&0) {
+            out.pop();
+        }
+        out
+    }
+
+    fn norm(neg: bool, mut mag: Vec<u32>) -> BigInt {
+        while mag.last() == Some(&0) {
+            mag.pop();
+        }
+        BigInt {
+            neg: neg && !mag.is_empty(),
+            mag,
+        }
+    }
+
+    pub fn add(&self, other: &BigInt) -> BigInt {
+        if self.neg == other.neg {
+            BigInt::norm(self.neg, BigInt::add_mag(&self.mag, &other.mag))
+        } else {
+            match BigInt::cmp_mag(&self.mag, &other.mag) {
+                std::cmp::Ordering::Equal => BigInt { neg: false, mag: vec![] },
+                std::cmp::Ordering::Greater => BigInt::norm(self.neg, BigInt::sub_mag(&self.mag, &other.mag)),
+                std::cmp::Ordering::Less => BigInt::norm(other.neg, BigInt::sub_mag(&other.mag, &self.mag)),
+            }
+        }
+    }
+
+    pub fn sub(&self, other: &BigInt) -> BigInt {
+        self.add(&other.negated())
+    }
+
+    pub fn negated(&self) -> BigInt {
+        BigInt {
+            neg: !self.neg,
+            mag: self.mag.clone(),
+        }
+    }
+
+    pub fn mul(&self, other: &BigInt) -> BigInt {
+        if self.is_zero() || other.is_zero() {
+            return BigInt { neg: false, mag: vec![] };
+        }
+        let mut out = vec![0u32; self.mag.len() + other.mag.len()];
+        for (i, &a) in self.mag.iter().enumerate() {
+            let mut carry: u64 = 0;
+            for (j, &b) in other.mag.iter().enumerate() {
+                let cur = out[i + j] as u64 + a as u64 * b as u64 + carry;
+                out[i + j] = cur as u32;
+                carry = cur >> 32;
+            }
+            let mut k = i + other.mag.len();
+            while carry > 0 {
+                let cur = out[k] as u64 + carry;
+                out[k] = cur as u32;
+                carry = cur >> 32;
+                k += 1;
+            }
+        }
+        BigInt::norm(self.neg != other.neg, out)
+    }
+
+    /// truncating division (matches i128 `/`); None = divide by zero
+    pub fn div(&self, other: &BigInt) -> Option<BigInt> {
+        let (q, _) = self.divmod(other)?;
+        Some(q)
+    }
+
+    /// remainder with the dividend's sign (matches i128 `%`); None = /0
+    pub fn rem(&self, other: &BigInt) -> Option<BigInt> {
+        let (_, r) = self.divmod(other)?;
+        Some(r)
+    }
+
+    fn divmod(&self, other: &BigInt) -> Option<(BigInt, BigInt)> {
+        if other.is_zero() {
+            return None;
+        }
+        if BigInt::cmp_mag(&self.mag, &other.mag) == std::cmp::Ordering::Less {
+            return Some((
+                BigInt { neg: false, mag: vec![] },
+                self.clone(),
+            ));
+        }
+        // binary long division
+        let mut q = vec![0u32; self.mag.len()];
+        let mut rem: Vec<u32> = vec![];
+        let total_bits = self.mag.len() * 32;
+        for bit in (0..total_bits).rev() {
+            // rem = rem << 1 | self_bit
+            BigInt::shl1(&mut rem);
+            if (self.mag[bit / 32] >> (bit % 32)) & 1 == 1 {
+                if rem.is_empty() {
+                    rem.push(1);
+                } else {
+                    rem[0] |= 1;
+                }
+            }
+            if BigInt::cmp_mag(&rem, &other.mag) != std::cmp::Ordering::Less {
+                rem = BigInt::sub_mag(&rem, &other.mag);
+                q[bit / 32] |= 1 << (bit % 32);
+            }
+        }
+        Some((
+            BigInt::norm(self.neg != other.neg, q),
+            BigInt::norm(self.neg, rem),
+        ))
+    }
+
+    fn shl1(v: &mut Vec<u32>) {
+        let mut carry = 0u32;
+        for limb in v.iter_mut() {
+            let nc = *limb >> 31;
+            *limb = (*limb << 1) | carry;
+            carry = nc;
+        }
+        if carry > 0 {
+            v.push(carry);
+        }
+    }
+
+    pub fn cmp(&self, other: &BigInt) -> std::cmp::Ordering {
+        use std::cmp::Ordering;
+        match (self.neg, other.neg) {
+            (true, false) => Ordering::Less,
+            (false, true) => Ordering::Greater,
+            (false, false) => BigInt::cmp_mag(&self.mag, &other.mag),
+            (true, true) => BigInt::cmp_mag(&other.mag, &self.mag),
+        }
+    }
+
+    /// Two's-complement truncate to a fixed width — `as u8` on 300 is 44,
+    /// `as i8` on 200 is -56 (§7.1: a cast truncates because you said so).
+    pub fn trunc_to_width(&self, bits: u32, signed: bool) -> i128 {
+        let full = (bits / 32) as usize;
+        let lo = (bits % 32) as usize;
+        let mut mag: Vec<u32> = self.mag.iter().take(full).cloned().collect();
+        if lo > 0 {
+            let mask = (1u32 << lo) - 1;
+            if let Some(&l) = self.mag.get(full) {
+                mag.push(l & mask);
+            }
+        }
+        let mut u: u128 = 0;
+        for (i, limb) in mag.iter().enumerate() {
+            u |= (*limb as u128) << (32 * i);
+        }
+        if signed {
+            let half = 1u128 << (bits - 1);
+            if u >= half {
+                (u as i128) - (1i128 << bits)
+            } else {
+                u as i128
+            }
+        } else {
+            u as i128
+        }
+    }
+}
+
+impl From<i128> for BigInt {
+    fn from(v: i128) -> BigInt {
+        BigInt::from_i128(v)
+    }
+}
+
+/// Parse a decimal int literal at full precision: i128 fast path, bigint
+/// promotion for absurd bounds (§7.1 — slow, never wrong).
+pub fn int_from_dec(s: &str) -> Num {
+    match s.parse::<i128>() {
+        Ok(v) => Num::Int(v),
+        Err(_) => match BigInt::from_dec(s) {
+            Some(b) => Num::Big(Arc::new(b)),
+            None => Num::Int(0),
+        },
     }
 }
 
@@ -590,3 +1136,40 @@ const _: () = {
     assert_send_sync::<Env>();
     assert_send_sync::<FuncVal>();
 };
+
+/// Deep structural copy (§19.2): fresh Arcs for Str, Tuple, Record, List
+/// and Map; shared-by-design values (Func, Channel, Ui, Weak, Type, Err,
+/// Poison) clone their handle. Scalars copy. Used to hand zap code a
+/// private `val:` tree outside a custom zap CLI.
+pub fn deep_copy(v: &Value) -> Value {
+    match v {
+        Value::Str(s) => Value::Str(Arc::new(Mutex::new(s.lock().unwrap().clone()))),
+        // a &str slice is a borrow — its handle shares the backing string
+        Value::StrSlice { .. } => v.clone(),
+        Value::Tuple(t) => Value::Tuple(Arc::new(Mutex::new(
+            t.lock().unwrap().iter().map(deep_copy).collect(),
+        ))),
+        Value::Record { ty, fields } => Value::Record {
+            ty: ty.clone(),
+            fields: Arc::new(Mutex::new(
+                fields
+                    .lock()
+                    .unwrap()
+                    .iter()
+                    .map(|(k, val)| (k.clone(), deep_copy(val)))
+                    .collect(),
+            )),
+        },
+        Value::List(l) => Value::List(Arc::new(Mutex::new(
+            l.lock().unwrap().iter().map(deep_copy).collect(),
+        ))),
+        Value::Map(m) => Value::Map(Arc::new(Mutex::new(
+            m.lock()
+                .unwrap()
+                .iter()
+                .map(|(k, val)| (deep_copy(k), deep_copy(val)))
+                .collect(),
+        ))),
+        other => other.clone(),
+    }
+}

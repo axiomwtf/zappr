@@ -52,6 +52,10 @@ fn val_to_zvalc(v: &Value) -> ZValC {
             z.tag = Z_INT;
             z.u.i = *i as i64;
         }
+        Value::BigInt(b) => {
+            z.tag = Z_INT;
+            z.u.i = b.to_i128().unwrap_or(i128::MAX) as i64;
+        }
         Value::Float(f) => {
             z.tag = Z_FLOAT;
             z.u.f = *f;
@@ -306,7 +310,18 @@ pub fn run(win: &Arc<Mutex<UiElement>>, vm: *mut Vm, efficient: bool, frame_ms: 
             // drive zap_gui_feed/zap_gui_step from the browser event
             // loop. The marshalled tree and HOST_VM stay alive for the
             // life of the page, intentionally not freed.
-            let _ = zapgui::zap_gui_attach(LAST_TREE, cb, rcb, 800, 600, efficient as i32, frame_ms as i32);
+            // Size: the loader exports the viewport as ZAP_GUI_SIZE=WxH
+            // (§18.1 — the web canvas is the full window, no letterbox);
+            // headless/other wasi hosts fall back to 800x600.
+            let (w, h) = std::env::var("ZAP_GUI_SIZE")
+                .ok()
+                .and_then(|s| {
+                    let (a, b) = s.split_once('x')?;
+                    Some((a.trim().parse::<i32>().ok()?, b.trim().parse::<i32>().ok()?))
+                })
+                .filter(|(w, h)| *w > 0 && *h > 0)
+                .unwrap_or((800, 600));
+            let _ = zapgui::zap_gui_attach(LAST_TREE, cb, rcb, w, h, efficient as i32, frame_ms as i32);
             return 1;
         }
         #[cfg(not(target_os = "wasi"))]

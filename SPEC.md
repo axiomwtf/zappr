@@ -59,7 +59,7 @@ zap (one Rust binary)
 ├── parser         → AST
 ├── checker        → types, exclusivity, bounds, naming law, tidiness law, no-shadowing
 ├── call-collector → transitive closure of calls (the whole inclusion story, §12)
-├── codegen        → native codegen for linux / windows / wasm (no LLVM)
+├── codegen        → artifact assembly: reachability packing + host stamping + signing (§18.1, §12)
 ├── linker config  → static binaries, Ed25519 signing
 └── ui runtime     → native renderer + canvas bridge for web
 ```
@@ -68,7 +68,7 @@ zap (one Rust binary)
 - **Incremental and content-hashed.** A touched file recompiles alone; caches live in the system temp dir, never in the project.
 - **One visibility domain.** std, dependencies and app code get identical treatment. There is no "trusted std" tier — see §12.
 - **The checker is fast by construction, not by tuning.** Structural types need no cross-module unification: a module checks against the flattened signatures of what it calls, in parallel, and a touched file re-checks alone. Exclusivity checks (§15.1) are per-function local. There is no whole-program type fixpoint anywhere in the pipeline.
-- **Fast codegen, not LLVM.** Cranelift-tier codegen for v1; hand-tuned backends later. Fast compile wins over peak runtime perf.
+- **No backend to build.** zap compiles to itself: an artifact is the zap host binary stamped with the packed, reachable source of your program (§18.1) and run in-process at startup. Nothing else — no LLVM, no Cranelift, no external toolchain — stands between your source and the machine.
 
 ---
 
@@ -203,6 +203,14 @@ match s {
 - **fnType is not the union tool.** fnType (§8.1) checks a value against *one expected type* at a boundary — a mismatch is a `wrongReturnType` poison, never "the other variant". Unions narrow with `match`; error boundaries narrow with `.fnType`. The two never swap jobs.
 
 **Collection literals:** `[]` is an empty list, `{}` an empty map (§10), `{k: v, k2: v2}` a populated map. Maps are `Map(K, V)` values; keys and values are plain expressions, evaluated where the literal sits.
+
+### 7.7 Constant folding
+
+Pure computation with all-constant arguments folds to its result when the module is parsed — before checking, before packing, before the host ever runs it (§20 row 1):
+
+- Literal arithmetic (`2 + 3`, checked — overflow leaves the expression for the growable runtime path, §7.1), string concatenation of literals, unary negation and not, and casts of literals.
+- Pure builtins over constant args: `len` of a string literal, `math.abs` / `math.min` / `math.max` / `math.sqrt` / `math.floor` / `math.ceil`.
+- Side-effecting calls never fold, division by zero never folds, and everything else is left to run time. Folding happens once per module and rides the content-hashed AST cache (§4), so it costs nothing on untouched files.
 
 ---
 
@@ -598,11 +606,11 @@ Artifacts land in `dist/`, named after the project, split by profile:
 dist/debug/<name>          /// zap build        (-O0 -g)
 dist/release/<name>        /// zap build --release  (-O2)
 dist/debug/<name>.exe      /// --target=windows
-dist/debug/<name>.wasm + <name>.html   /// --target=web
+dist/debug/app.wasm + 404.html      /// --target=web
 ```
 
 - **linux / windows:** one static executable per platform. License headers ride inside the binary as a comment section. The native renderer is statically linked Rust: Wayland (wl_shm + xdg-shell, real server-side decorations) on Linux; X11 is not used. Windows uses Win32 GDI. The executable is the zap host binary (the full Rust toolchain runtime) with the project source tree packed into a `ZAPP` footer archive; at startup the host extracts it to a content-keyed cache dir and runs `main` in-process. No external compiler, linker or runtime is involved at build or run time.
-- **web:** exactly two files: `<name>.wasm` (the whole program, UI engine included, compiled to `wasm32-wasip1`) and `<name>.html` (a small, static, self-contained loader stamped verbatim from inside zap, same bytes for every project). The project archive rides inside the `.wasm` as a `zappr` custom section; the loader carries a minimal WASI preview1 shim over an in-memory filesystem, extracts the archive before `_start`, and afterwards drives the GUI: the wasm host renders frames into an exported framebuffer and the page blits damage rects to a `<canvas>` via `putImageData`, feeding pointer events back through exported entry points. No JS shims beyond the loader, no bundler, no hidden third file.
+- **web:** exactly two files: `app.wasm` (the whole program, UI engine included, compiled to `wasm32-wasip1`) and `404.html` (a small, static, self-contained loader stamped verbatim from inside zap, same bytes for every project — the fixed `app.wasm` name is what lets it fetch a relative URL from any static host). The project archive rides inside the `.wasm` as a `zappr` custom section; the loader carries a minimal WASI preview1 shim over an in-memory filesystem, extracts the archive before `_start`, and afterwards drives the GUI: the wasm host renders frames into an exported framebuffer and the page blits damage rects to a `<canvas>` via `putImageData`, feeding pointer events back through exported entry points. No JS shims beyond the loader, no bundler, no hidden third file.
 
 ### 18.2 Signing
 
@@ -710,19 +718,19 @@ Anything after the command name is that command's argv — `zap stamp --build 3`
 
 ## 20. Call Flattening
 
-Because the compiler sees every call with full semantics, in one visibility domain, known calls **flatten**: the compiler emits what the call was going to do, not the call.
+Because the compiler sees every call with full semantics, in one visibility domain, known calls **flatten**: the compiled program performs what the call was going to do, not the call.
 
 | Case | Behavior |
 |------|----------|
-| Pure computation, known args (`math`, string ops, json of literals) | folds to its result during compilation |
-| Known semantics + known args (`thisShell.shellOut`, file IO) | emits the flattened form — the direct operation, wrapper layers removed |
-| Dynamic args | stays a runtime call, but through the flattened, specialized path |
+| Pure computation, known args (`math`, string ops, json of literals) | folds to its result during compilation (§7 constant folding) |
+| Known semantics + known args (`thisShell.shellOut`, file IO) | dispatches at run time through the host's direct builtin — the operation itself, wrapper layers removed |
+| Dynamic args | same direct builtin path; only the values are unknown until run time |
 
 ```go
 !sha = thisShell.shellOut("git rev-parse HEAD")
 ```
 
-compiles to a direct `git` exec plus stdout capture. It does **not** compile to a `shellOut` call that spawns `/bin/sh`, parses the command string, then execs git — the shell-parsing wrapper layer is flattened away at build time. That is the whole trick: where a naive toolchain emits call-upon-wrapper-upon-parse, zap emits the work, once, directly.
+runs as a direct `git` exec plus stdout capture: the host's `shellOut` builtin spawns the program directly. It does **not** go through a `/bin/sh` wrapper that parses the command string first (that fallback exists only for commands with shell metacharacters). That is the whole trick: where a naive toolchain emits call-upon-wrapper-upon-parse, zap performs the work, once, directly.
 
 The same flattening removes repetition anywhere the compiler can see it: repeated known-shape calls collapse to their direct forms, wrapper layers around wrapper layers disappear, and external dependencies flatten identically — they ship as source, so their semantics are as visible as std's.
 
@@ -733,7 +741,7 @@ The same flattening removes repetition anywhere the compiler can see it: repeate
 - **Under 5 seconds** for a full build; incremental much faster.
 - Parallel compilation by module; incremental content-hashed caches in the system temp dir.
 - Generics monomorphize per-called-instantiation only (§10); the inclusion rule guarantees no unused instantiations.
-- No LLVM: Cranelift-tier codegen, hand-tuned later.
+- No backend of its own: the artifact is the host binary plus packed reachable source (§18.1); nothing to tune, nothing to link.
 - Binary size = sum of what you called. Nothing else.
 - Precompiled module state; no repeated import-graph re-parsing.
 

@@ -1280,7 +1280,7 @@ mod ft {
         fn measure(&self, fam: &str, px: i32, s: &str) -> (i32, i32) {
             self.measure_ft(fam, px, s)
         }
-        fn blit(&self, g: &mut Gui) {
+        fn blit(&self, g: &mut Gui) -> Vec<(u32, u32, u32, u32)> {
             let ops = std::mem::take(&mut g.texts);
             for op in &ops {
                 let Some((face, _asc, _lh)) = self.face_for(&op.fam, op.px) else { continue };
@@ -1294,6 +1294,7 @@ mod ft {
                 }
             }
             g.texts = ops;
+            Vec::new() // text lands in the fb — the pixel diff sees it
         }
     }
 }
