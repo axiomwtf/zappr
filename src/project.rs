@@ -148,7 +148,7 @@ pub fn load(dir: &Path, include_tests: bool) -> Result<Project, String> {    let
         }
         let src = std::fs::read_to_string(&path)
             .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let prog = parser::parse(&src).map_err(|e| {
+        let prog = crate::astcache::parse_cached(&src).map_err(|e| {
             format!("{}:{}:{}: parse error: {}", path.display(), e.line, e.col, e.msg)
         })?;
         modules.push((mname, path, prog));
@@ -187,6 +187,12 @@ pub fn load(dir: &Path, include_tests: bool) -> Result<Project, String> {    let
 }
 
 pub fn find_root(dir: &Path) -> Result<PathBuf, String> {
+    // WASI (web host): the loader's in-memory filesystem has no
+    // canonicalize — std panics on it — and pre-pack paths are already
+    // rooted, so skip resolution there.
+    #[cfg(target_os = "wasi")]
+    let mut cur = dir.to_path_buf();
+    #[cfg(not(target_os = "wasi"))]
     let mut cur = dir.canonicalize().unwrap_or_else(|_| dir.to_path_buf());
     loop {
         if cur.join("Zappr.yaml").exists() {
@@ -284,14 +290,38 @@ pub fn check_project(p: &Project) -> Result<Vec<String>, String> {
         p.modules.iter().map(|(m, _, prog)| (m.as_str(), prog)),
     );
     let mut errors = Vec::new();
-    for (mname, path, prog) in &p.modules {
-        check_program(mname, path, prog, &mut notes)?;
-        let out = crate::checker::check_program(prog, mname, &globals);
-        for w in out.warnings {
-            notes.push(format!("{}: {w}", path.display()));
-        }
-        for e in out.errors {
-            errors.push(format!("{}: {e}", path.display()));
+    // parallel by module (§3 principle 9, §12): independent `.znz` files
+    // check concurrently against the shared, read-only symbol table —
+    // per-function local checks, no cross-module fixpoint
+    let results: Vec<Result<Vec<String>, String>> = std::thread::scope(|s| {
+        let handles: Vec<_> = p
+            .modules
+            .iter()
+            .map(|(mname, path, prog)| {
+                let globals = &globals;
+                s.spawn(move || -> Result<Vec<String>, String> {
+                    let mut local_notes = Vec::new();
+                    check_program(mname, path, prog, &mut local_notes)?;
+                    let out = crate::checker::check_program(prog, mname, globals);
+                    for w in out.warnings {
+                        local_notes.push(format!("{}: {w}", path.display()));
+                    }
+                    for e in out.errors {
+                        local_notes.push(format!("{}: {e}", path.display()));
+                    }
+                    Ok(local_notes)
+                })
+            })
+            .collect();
+        handles
+            .into_iter()
+            .map(|h| h.join().unwrap_or_else(|_| Err("module check thread panicked".into())))
+            .collect()
+    });
+    for r in results {
+        match r {
+            Ok(local) => notes.extend(local),
+            Err(e) => errors.push(e),
         }
     }
     if !errors.is_empty() {

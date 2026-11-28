@@ -134,6 +134,8 @@ pub struct MatchArm {
 #[derive(Debug, Clone)]
 pub enum Expr {
     Int(i128),
+    /// decimal literal past i128 — parsed at full precision (§7.1)
+    BigLit(String),
     Float(f64),
     Str(Vec<StrPart>),
     Bool(bool),
@@ -1194,11 +1196,12 @@ impl Parser {
     fn parse_primary(&mut self) -> Result<Expr, ParseError> {
         let t = self.bump();
         match t.tok {
-            Tok::Int(s) => Ok(Expr::Int(s.parse().map_err(|_| ParseError {
-                line: t.line,
-                col: t.col,
-                msg: format!("integer literal `{s}` out of range"),
-            })?)),
+            Tok::Int(s) => match s.parse::<i128>() {
+                Ok(v) => Ok(Expr::Int(v)),
+                // growable int (§7.1): a literal past i128 keeps its exact
+                // digits — arbitrary precision, never an out-of-range error
+                Err(_) => Ok(Expr::BigLit(s)),
+            },
             Tok::Float(s) => Ok(Expr::Float(s.parse().map_err(|_| ParseError {
                 line: t.line,
                 col: t.col,

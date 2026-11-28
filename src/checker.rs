@@ -429,7 +429,7 @@ impl Checker<'_> {
     /// scalars copy; everything else moves)
     fn copyable_expr(&self, e: &Expr) -> bool {
         match e {
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Null => true,
+            Expr::Int(_) | Expr::BigLit(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Null => true,
             Expr::Ident(n) => self.is_local(n) && self.copyable(n),
             Expr::Unary { expr, .. } => self.copyable_expr(expr),
             Expr::Cast { expr, ty } => scalar_ty(ty) || self.copyable_expr(expr),
@@ -850,7 +850,7 @@ impl Checker<'_> {
     /// itself (§15.1).
     fn walk(&mut self, e: &Expr, move_here: bool, module: &str, fname: &str) {
         match e {
-            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Null => {}
+            Expr::Int(_) | Expr::BigLit(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Null => {}
             Expr::Str(parts) => {
                 // route pattern args keep `{param}` literal — no interp
                 // name checks inside (§16.3)

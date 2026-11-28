@@ -5,7 +5,7 @@
 use crate::parser::{
     BinOp, Expr, ForPat, Item, MatchArm, Program, Stmt, StrPart, TypeExpr, UnOp,
 };
-use crate::value::{values_equal, ChannelShared, ErrVal, FuncVal, Num, PoisonKind, TypeRepr, Value};
+use crate::value::{values_equal, ChannelShared, ErrVal, FuncVal, PoisonKind, TypeRepr, Value};
 use crate::value::Env as Scope;
 use std::sync::Mutex;
 use std::collections::{HashMap, HashSet};
@@ -93,6 +93,13 @@ pub struct Vm {
     /// > 0 while evaluating a route pattern argument — `{param}` segments
     /// stay literal (§16.3)
     pattern_depth: usize,
+    /// true only inside a custom zap CLI command — the only context where
+    /// the live `val:` tree is reachable and writes persist (§19.2)
+    pub build_privileges: bool,
+    /// declared fixed-width integer types by name (§7.1). Names are
+    /// declared exactly once (§6.3), so one flat map is enough — every
+    /// later write to that name is held to the declared width.
+    var_widths: HashMap<String, (&'static str, u32, bool)>,
 }
 
 /// Live access state for one guarded cell (§15.1).
@@ -178,6 +185,8 @@ impl Vm {
             access: Arc::new(Mutex::new(AccessInner::default())),
             cancel: None,
             pattern_depth: 0,
+            build_privileges: false,
+            var_widths: HashMap::new(),
         }
     }
 
@@ -192,6 +201,21 @@ impl Vm {
             access: self.access.clone(),
             cancel,
             pattern_depth: 0,
+            build_privileges: self.build_privileges,
+            var_widths: self.var_widths.clone(),
+        }
+    }
+
+    /// The `val:` tree (§19.2). With build privileges (a custom zap CLI)
+    /// this is the live tree — writes persist back into Zappr.yaml.
+    /// Without, code gets a private deep copy: vals are immutable from
+    /// within Zappr code, so a write lands on the copy and the live tree
+    /// is never reachable.
+    fn val_tree(&self) -> Value {
+        if self.build_privileges {
+            self.prog.zap_yaml.clone()
+        } else {
+            crate::value::deep_copy(&self.prog.zap_yaml)
         }
     }
 
@@ -647,7 +671,7 @@ impl Vm {
         self.push_scope();
         // bind args positionally; soft arity (§9.2)
         let mut rest = Vec::new();
-        for (i, (pname, _pty)) in params.iter().enumerate() {
+        for (i, (pname, pty)) in params.iter().enumerate() {
             let v = if i < args.len() {
                 args[i].clone()
             } else {
@@ -658,6 +682,29 @@ impl Vm {
                     actual: "<missing>".into(),
                 }
             };
+            // fixed-width param (§7.1): the arg must fit, and the param
+            // keeps its width for later writes inside the fn
+            if let Some(pty) = pty {
+                if let Some(w) = cast_width(pty) {
+                    let over = match &v {
+                        Value::Int(i) => !int_fits(*i, &w),
+                        // a grown int never fits a fixed-width param (§7.1)
+                        Value::BigInt(_) => true,
+                        _ => false,
+                    };
+                    if over {
+                        return Err(RuntimeError {
+                            msg: format!(
+                                "arg {} for `{pname}` does not fit in {} — narrowing is an explicit cast (`as {}`) (SPEC §7.1)",
+                                v.display(),
+                                w.0, w.0
+                            ),
+                            line: self.cur_line,
+                        });
+                    }
+                    self.var_widths.insert(pname.clone(), w);
+                }
+            }
             self.declare(pname, v)?;
         }
         if args.len() > params.len() {
@@ -710,14 +757,46 @@ impl Vm {
         match stmt {
             Stmt::Decl {
                 name,
-                ty: _,
+                ty,
                 init,
                 line,
             } => {
                 self.cur_line = *line;
                 let v = self.eval(init)?;
-                self.declare(name, self.post_decl(name, v))?;
-                Ok(Flow::Normal)
+                // fixed-width declaration (§7.1): the compiler holds you to
+                // the choice — the init must fit, and the name keeps its
+                // width on every later write. Narrowing is `as`, which
+                // truncates because you said so.
+                if let Some(ty) = ty {
+                    if let Some(w) = cast_width(ty) {
+                        let checked = self.post_decl(name, v);
+                        let over = match &checked {
+                            Value::Int(i) => !int_fits(*i, &w),
+                            // a grown int never fits a fixed-width decl (§7.1)
+                            Value::BigInt(_) => true,
+                            _ => false,
+                        };
+                        if over {
+                            return Err(RuntimeError {
+                                msg: format!(
+                                    "value {} does not fit in {} — declare at `int` and narrow explicitly with `as {}` (SPEC §7.1)",
+                                    checked.display(),
+                                    w.0, w.0
+                                ),
+                                line: *line,
+                            });
+                        }
+                        self.var_widths.insert(name.clone(), w);
+                        self.declare(name, checked)?;
+                        Ok(Flow::Normal)
+                    } else {
+                        self.declare(name, self.post_decl(name, v))?;
+                        Ok(Flow::Normal)
+                    }
+                } else {
+                    self.declare(name, self.post_decl(name, v))?;
+                    Ok(Flow::Normal)
+                }
             }
             Stmt::DeclTuple { names, init, line } => {
                 self.cur_line = *line;
@@ -745,6 +824,29 @@ impl Vm {
                 line,
             } => {
                 self.cur_line = *line;
+                let width = self.var_widths.get(target).copied();
+                let check_width = |v: &Value, line: usize| -> Result<(), RuntimeError> {
+                    let over = match (width, v) {
+                        (Some(w), Value::Int(i)) => !int_fits(*i, &w),
+                        // a grown int never fits a fixed-width decl —
+                        // narrowing is `as` (§7.1)
+                        (Some(_), Value::BigInt(_)) => true,
+                        _ => false,
+                    };
+                    if over {
+                        if let Some(w) = width {
+                            return Err(RuntimeError {
+                                msg: format!(
+                                    "value {} does not fit in `{target}` of type {} — narrowing is an explicit cast (`as {}`) (SPEC §7.1)",
+                                    v.display(),
+                                    w.0, w.0
+                                ),
+                                line,
+                            });
+                        }
+                    }
+                    Ok(())
+                };
                 match op {
                     crate::parser::ReassignOp::Inc | crate::parser::ReassignOp::Dec => {
                         let cur = self.get(target).ok_or_else(|| RuntimeError {
@@ -753,6 +855,15 @@ impl Vm {
                         })?;
                         let nv = match cur {
                             Value::Int(i) => Value::Int(i + if *op == crate::parser::ReassignOp::Inc { 1 } else { -1 }),
+                            Value::BigInt(b) => {
+                                let one = crate::value::BigInt::from_i128(1);
+                                let nb = if *op == crate::parser::ReassignOp::Inc {
+                                    b.add(&one)
+                                } else {
+                                    b.sub(&one)
+                                };
+                                Value::BigInt(std::sync::Arc::new(nb))
+                            }
                             Value::Float(f) => Value::Float(f + if *op == crate::parser::ReassignOp::Inc { 1.0 } else { -1.0 }),
                             _ => {
                                 return Err(RuntimeError {
@@ -761,11 +872,13 @@ impl Vm {
                                 })
                             }
                         };
+                        check_width(&nv, *line)?;
                         self.set(target, nv)?;
                         Ok(Flow::Normal)
                     }
                     crate::parser::ReassignOp::Set => {
                         let v = self.eval(value.as_ref().unwrap())?;
+                        check_width(&v, *line)?;
                         self.set(target, v)?;
                         Ok(Flow::Normal)
                     }
@@ -778,11 +891,12 @@ impl Vm {
                 line,
             } => {
                 self.cur_line = *line;
-                // `val` is ambient — resolve like zapYaml (§19.2); the map
-                // is shared with prog, so the write reaches the CLI's
-                // write-back
+                // `val` is ambient — resolve like zapYaml (§19.2); with
+                // build privileges the live tree is shared, so the write
+                // reaches the CLI's write-back; without, this mutates a
+                // private copy and vals stay immutable (§19.2)
                 let ov = match obj.as_str() {
-                    "val" | "zapYaml" => self.prog.zap_yaml.clone(),
+                    "val" | "zapYaml" => self.val_tree(),
                     _ => self.get(obj).ok_or_else(|| RuntimeError {
                         msg: format!("unknown object `{obj}`"),
                         line: *line,
@@ -859,6 +973,7 @@ impl Vm {
                     let n = self.eval(inner)?;
                     let count = match n {
                         Value::Int(i) => i.max(0) as u64,
+                        Value::BigInt(b) => b.to_i128().map(|i| i.max(0) as u64).unwrap_or(u64::MAX),
                         Value::Float(f) => f.max(0.0) as u64,
                         _ => {
                             return Err(RuntimeError {
@@ -1350,6 +1465,7 @@ impl Vm {
     pub fn eval(&mut self, e: &Expr) -> Result<Value, RuntimeError> {
         match e {
             Expr::Int(i) => Ok(Value::Int(*i)),
+            Expr::BigLit(s) => Ok(crate::value::int_from_dec(s).to_value()),
             Expr::Float(f) => Ok(Value::Float(*f)),
             Expr::Bool(b) => Ok(Value::Bool(*b)),
             Expr::Null => Ok(Value::Nothing),
@@ -1392,6 +1508,7 @@ impl Vm {
                 match op {
                     UnOp::Neg => match v {
                         Value::Int(i) => Ok(Value::Int(-i)),
+                        Value::BigInt(b) => Ok(Value::BigInt(std::sync::Arc::new(b.negated()))),
                         Value::Float(f) => Ok(Value::Float(-f)),
                         _ => return self.err(format!("cannot negate {}", v.type_repr().name())),
                     },
@@ -1409,6 +1526,12 @@ impl Vm {
                     if let Some(w) = cast_width(ty) {
                         return match v {
                             Value::Int(i) => Ok(Value::Int(trunc_int(i, Some(w)))),
+                            // a grown int narrows to the fixed width when
+                            // you said so — two's complement on the true
+                            // value (§7.1)
+                            Value::BigInt(b) => Ok(Value::Int(
+                                b.trunc_to_width(w.1, w.2),
+                            )),
                             Value::Float(f) => {
                                 Ok(Value::Int(trunc_int(f as i128, Some(w))))
                             }
@@ -1421,7 +1544,25 @@ impl Vm {
                         };
                     }
                     return match v {
-                        Value::Int(_) | Value::Float(_) => Ok(v),
+                        Value::Int(_) | Value::BigInt(_) | Value::Float(_) => Ok(v),
+                        _ => Ok(Value::Poison {
+                            kind: PoisonKind::WrongReturnType,
+                            origin: "as cast".into(),
+                            expected: tr.name(),
+                            actual: v.type_repr().name(),
+                        }),
+                    };
+                }
+                // f32 is the opt-in fixed form of float (§7.1): the cast
+                // narrows precision; the default float keeps f64
+                if let TypeRepr::Float = tr {
+                    if matches!(&*ty, crate::parser::TypeExpr::Named(n) if n == "f32") {
+                        if let Value::Float(f) = v {
+                            return Ok(Value::Float((f as f32) as f64));
+                        }
+                    }
+                    return match v {
+                        Value::Float(_) | Value::Int(_) | Value::BigInt(_) => Ok(v),
                         _ => Ok(Value::Poison {
                             kind: PoisonKind::WrongReturnType,
                             origin: "as cast".into(),
@@ -1529,13 +1670,13 @@ impl Vm {
             _ => {}
         }
         if name == "zapYaml" {
-            return Ok(self.prog.zap_yaml.clone());
+            return Ok(self.val_tree());
         }
         if name == "val" {
             // §19.2: val is the same tree as zapYaml — readable everywhere,
-            // writable only inside a custom zap CLI (the map is shared, so
-            // field writes mutate it and the CLI's caller persists them)
-            return Ok(self.prog.zap_yaml.clone());
+            // writable only inside a custom zap CLI; everywhere else code
+            // sees a private deep copy, so the live tree stays unreachable
+            return Ok(self.val_tree());
         }
         let v = self.get(name).ok_or_else(|| RuntimeError {
             msg: format!("unknown name `{name}`"),
@@ -1685,6 +1826,21 @@ impl Vm {
                     line: self.cur_line,
                 }),
             },
+            Value::StrSlice { .. } => match name {
+                // borrowed reads pass through — zero-copy (§7.2)
+                "len" => {
+                    Ok(Value::Int(obj.as_str_view().chars().count() as i128))
+                }
+                "upper" | "lower" | "trim" => self.method_call(
+                    &Value::str(obj.as_str_view()),
+                    name,
+                    vec![],
+                ),
+                _ => Err(RuntimeError {
+                    msg: "cannot mutate a borrowed &str — slice reads only (§7.2)".into(),
+                    line: self.cur_line,
+                }),
+            },
             Value::Type(t) => Ok(Value::Func(Arc::new(FuncVal {
                 name: format!("type.{}", t.name()),
                 params: vec![],
@@ -1789,6 +1945,18 @@ impl Vm {
             BinOp::Lt | BinOp::Gt | BinOp::Le | BinOp::Ge => {
                 use crate::value::as_num;
                 match (as_num(&lv), as_num(&rv)) {
+                    // int/bigint compare exactly (§7.1) — never through f64
+                    (Some(a), Some(b)) if a.is_int() && b.is_int() => {
+                        let ord = a.cmp_num(&b);
+                        let res = match (op, ord) {
+                            (BinOp::Lt, Some(o)) => o.is_lt(),
+                            (BinOp::Gt, Some(o)) => o.is_gt(),
+                            (BinOp::Le, Some(o)) => o.is_le(),
+                            (BinOp::Ge, Some(o)) => o.is_ge(),
+                            _ => false,
+                        };
+                        Ok(Value::Bool(res))
+                    }
                     (Some(a), Some(b)) => {
                         let (a, b) = (a.as_f64(), b.as_f64());
                         let res = match op {
@@ -1801,8 +1969,8 @@ impl Vm {
                         Ok(Value::Bool(res))
                     }
                     _ => match (&lv, &rv) {
-                        (Value::Str(a), Value::Str(b)) => {
-                            let (a, b) = (a.lock().unwrap().clone(), b.lock().unwrap().clone());
+                        (a, b) if a.is_str_like() && b.is_str_like() => {
+                            let (a, b) = (a.as_str_view(), b.as_str_view());
                             let res = match op {
                                 BinOp::Lt => a < b,
                                 BinOp::Gt => a > b,
@@ -1835,6 +2003,10 @@ impl Vm {
             s.push_str(&b.lock().unwrap());
             return Ok(Value::str(s));
         }
+        // &str concatenates read-through — result is a fresh owned str (§7.2)
+        if l.is_str_like() && r.is_str_like() {
+            return Ok(Value::str(format!("{}{}", l.as_str_view(), r.as_str_view())));
+        }
         if let (Value::Str(a), b) = (l, r) {
             if !matches!(b, Value::Str(_)) {
                 let mut s = a.lock().unwrap().clone();
@@ -1850,10 +2022,7 @@ impl Vm {
             }
         }
         match (as_num(l), as_num(r)) {
-            (Some(a), Some(b)) => match (a, b) {
-                (Num::Int(x), Num::Int(y)) => Ok(Value::Int(x + y)),
-                _ => Ok(Value::Float(a.as_f64() + b.as_f64())),
-            },
+            (Some(a), Some(b)) => Ok(crate::value::Num::to_value(a.add(b))),
             _ => self.err(format!(
                 "cannot add {} and {}",
                 l.type_repr().name(),
@@ -1871,26 +2040,28 @@ impl Vm {
                 r.type_repr().name()
             ));
         };
-        if let (Num::Int(x), Num::Int(y)) = (a, b) {
+        // growable int path (§7.1): small until it overflows, then bigint —
+        // `/` and `%` report zero divisors; mixed int/float goes to float
+        if a.is_int() && b.is_int() {
             let res = match op {
-                BinOp::Add => x + y,
-                BinOp::Sub => x - y,
-                BinOp::Mul => x * y,
+                BinOp::Add => a.add(b),
+                BinOp::Sub => a.sub(b),
+                BinOp::Mul => a.mul(b),
                 BinOp::Div => {
-                    if y == 0 {
-                        return self.err("division by zero".into());
-                    }
-                    x / y
+                    return a.div(b).map(crate::value::Num::to_value).ok_or_else(|| RuntimeError {
+                        msg: "division by zero".into(),
+                        line: self.cur_line,
+                    })
                 }
                 BinOp::Mod => {
-                    if y == 0 {
-                        return self.err("modulo by zero".into());
-                    }
-                    x % y
+                    return a.rem(b).map(crate::value::Num::to_value).ok_or_else(|| RuntimeError {
+                        msg: "modulo by zero".into(),
+                        line: self.cur_line,
+                    })
                 }
                 _ => unreachable!(),
             };
-            return Ok(Value::Int(res));
+            return Ok(crate::value::Num::to_value(res));
         }
         let (a, b) = (a.as_f64(), b.as_f64());
         let res = match op {
@@ -1974,10 +2145,14 @@ impl Vm {
                 let tok = toks.next().unwrap_or("");
                 let v = match ty.as_str() {
                     "int" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => {
-                        Value::Int(tok.parse().unwrap_or_else(|_| {
+                        if tok.parse::<i128>().is_ok()
+                            || crate::value::BigInt::from_dec(tok).is_some()
+                        {
+                            crate::value::int_from_dec(tok).to_value()
+                        } else {
                             eprintln!("zap: bad int input `{tok}` for `{var}`");
                             std::process::exit(1);
-                        }))
+                        }
                     }
                     "float" | "f32" | "f64" => Value::Float(tok.parse().unwrap_or(0.0)),
                     "str" => Value::str(tok),
@@ -2409,6 +2584,49 @@ impl Vm {
                 Ok(Value::List(Arc::new(Mutex::new(m.lock().unwrap().iter().map(|(_, v)| v.clone()).collect()))))
             }
             (Value::Str(s), "len") => Ok(Value::Int(s.lock().unwrap().chars().count() as i128)),
+            // s.slice(start, len) — zero-copy borrowed &str (§7.2)
+            (Value::Str(s), "slice") => {
+                let n = s.lock().unwrap().chars().count();
+                let st = args
+                    .first()
+                    .and_then(|v| crate::value::as_num(v))
+                    .map(|n| n.as_f64() as i64)
+                    .unwrap_or(0)
+                    .max(0) as usize;
+                let ln = args
+                    .get(1)
+                    .and_then(|v| crate::value::as_num(v))
+                    .map(|n| n.as_f64() as i64)
+                    .unwrap_or((n - st.min(n)) as i64)
+                    .max(0) as usize;
+                Ok(Value::StrSlice {
+                    s: Arc::clone(s),
+                    start: st.min(n),
+                    len: ln,
+                })
+            }
+            (Value::StrSlice { .. }, "len") => {
+                Ok(Value::Int(obj.as_str_view().chars().count() as i128))
+            }
+            // borrowed reads produce owned strings — the slice itself is
+            // never a write window (§7.2)
+            (Value::StrSlice { .. }, "upper") => Ok(Value::str(obj.as_str_view().to_uppercase())),
+            (Value::StrSlice { .. }, "lower") => Ok(Value::str(obj.as_str_view().to_lowercase())),
+            (Value::StrSlice { .. }, "trim") => Ok(Value::str(obj.as_str_view().trim().to_string())),
+            (Value::StrSlice { .. }, "contains") => {
+                let needle = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Value::Bool(obj.as_str_view().contains(&needle)))
+            }
+            (Value::StrSlice { .. }, "split") => {
+                let sep = args.first().map(|v| v.display()).unwrap_or_else(|| ",".into());
+                let parts: Vec<Value> =
+                    obj.as_str_view().split(&sep).map(|p| Value::str(p)).collect();
+                Ok(Value::List(Arc::new(Mutex::new(parts))))
+            }
+            (Value::StrSlice { .. }, _) => Err(RuntimeError {
+                msg: format!("cannot mutate a borrowed &str — `{name}` writes; slice reads only (§7.2)"),
+                line: self.cur_line,
+            }),
             (Value::Record { fields, .. }, "len") => Ok(Value::Int(fields.lock().unwrap().len() as i128)),
             (Value::Tuple(t), "len") => Ok(Value::Int(t.lock().unwrap().len() as i128)),
             (Value::Str(s), "upper") => Ok(Value::str(s.lock().unwrap().to_uppercase())),
@@ -2722,6 +2940,7 @@ impl Vm {
             }
             "math.abs" => Ok(args.first().map(|v| match v {
                 Value::Int(i) => Value::Int(i.abs()),
+                Value::BigInt(b) => Value::BigInt(std::sync::Arc::new(b.abs())),
                 Value::Float(f) => Value::Float(f.abs()),
                 _ => v.clone(),
             })),
@@ -2745,6 +2964,7 @@ impl Vm {
             "exit" => {
                 let code = args.first().map(|v| match v {
                     Value::Int(i) => *i as i32,
+                    Value::BigInt(b) => b.to_i128().unwrap_or(1) as i32,
                     _ => 0,
                 }).unwrap_or(0);
                 std::process::exit(code);
@@ -2783,8 +3003,15 @@ impl Vm {
             "str" => Ok(Value::str(args.first().map(|v| v.display()).unwrap_or_default())),
             "int" => Ok(match args.first() {
                 Some(Value::Int(i)) => Value::Int(*i),
+                Some(Value::BigInt(b)) => match b.to_i128() {
+                    Some(i) => Value::Int(i),
+                    None => Value::BigInt(b.clone()),
+                },
                 Some(Value::Float(f)) => Value::Int(*f as i128),
-                Some(Value::Str(s)) => Value::Int(s.lock().unwrap().parse().unwrap_or(0)),
+                Some(Value::Str(s)) => {
+                    let t = s.lock().unwrap().trim().to_string();
+                    crate::value::int_from_dec(&t).to_value()
+                }
                 _ => Value::Int(0),
             }),
             "float" => Ok(match args.first() {
@@ -2869,7 +3096,10 @@ impl Vm {
                 });
                 Ok(Value::Nothing)
             }
-            "spawn" => Ok(Value::Nothing),
+            "spawn" => Err(RuntimeError {
+                msg: "`spawn` is a statement — write `spawn f(args)` on its own line (§14)".into(),
+                line: self.cur_line,
+            }),
             _ => Err(RuntimeError {
                 msg: format!("unknown builtin `{name}`"),
                 line: self.cur_line,
@@ -2890,6 +3120,8 @@ impl Vm {
         // Typed arg info isn't passed here; infer: try int, then float, then str.
         if let Ok(i) = tok.parse::<i128>() {
             Ok(Value::Int(i))
+        } else if let Some(b) = crate::value::BigInt::from_dec(tok) {
+            Ok(Value::BigInt(std::sync::Arc::new(b)))
         } else if let Ok(f) = tok.parse::<f64>() {
             Ok(Value::Float(f))
         } else {
@@ -3010,6 +3242,20 @@ fn trunc_int(i: i128, w: Option<(&'static str, u32, bool)>) -> i128 {
         Some(("u32", ..)) => (i as u32) as i128,
         Some(("u64", ..)) => (i as u64) as i128,
         Some(_) => i,
+    }
+}
+
+/// Does `i` fit in the fixed-width type `w`? (§7.1 — the compiler holds
+/// you to the choice; implicit narrowing is an error, only `as` truncates.)
+fn int_fits(i: i128, w: &(&'static str, u32, bool)) -> bool {
+    let bits = w.1;
+    if w.2 {
+        let min = -(1i128 << (bits - 1));
+        let max = (1i128 << (bits - 1)) - 1;
+        i >= min && i <= max
+    } else {
+        let max = (1i128 << bits) - 1;
+        i >= 0 && i <= max
     }
 }
 
@@ -3155,7 +3401,7 @@ impl<'a> JsonP<'a> {
         if t.contains(['.', 'e', 'E']) {
             Value::Float(t.parse().unwrap_or(0.0))
         } else {
-            Value::Int(t.parse().unwrap_or(0))
+            crate::value::int_from_dec(t).to_value()
         }
     }
     fn array(&mut self) -> Value {

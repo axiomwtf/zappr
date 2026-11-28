@@ -11,6 +11,9 @@ use std::path::{Path, PathBuf};
 
 const MAGIC: &[u8; 4] = b"ZAPP";
 const FOOTER_LEN: usize = 8 + 4;
+/// ZLIC license-section footer length (§18.4): [u64 len][bytes][ZLIC]
+const LIC_MAGIC: &[u8; 4] = b"ZLIC";
+const LIC_FOOTER_LEN: usize = 8 + 4;
 /// ZAPR signature trailer length (linker.rs TRAILER_LEN)
 const SIG_TRAILER_LEN: usize = 100;
 
@@ -31,6 +34,13 @@ pub fn collect_files(p: &crate::project::Project) -> Result<Vec<(String, PathBuf
 
     let zap_dir = p.root.join("zap");
     collect_dir(&zap_dir, &p.root, &mut out)?;
+
+    // project fonts are runtime assets (§18.1 web GUI, guifont.rs):
+    // fonts/*.ttf must ride in the archive or custom faces never ship
+    let fonts_dir = p.root.join("fonts");
+    if fonts_dir.is_dir() {
+        collect_dir(&fonts_dir, &p.root, &mut out)?;
+    }
 
     // cli: entries are root-relative paths that may live outside zap/
     for rel in &p.config.cli {
@@ -63,8 +73,31 @@ fn collect_dir(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) -> Res
 }
 
 /// Serialize the project into the archive blob (without host/footer).
-pub fn pack(p: &crate::project::Project) -> Result<Vec<u8>, String> {
-    let files = collect_files(p)?;
+/// `keep` is the reachable-module set (§12.2, §21): `.znz` files whose
+/// module is not in it are left out — binary size = sum of what you
+/// called. Non-source files (config, license, assets, cli) always ride.
+pub fn pack(p: &crate::project::Project, keep: Option<&std::collections::HashSet<String>>) -> Result<Vec<u8>, String> {
+    let mut files = collect_files(p)?;
+    if let Some(keep) = keep {
+        // rel path → module name, from the loaded project's module list
+        let path_to_mod: std::collections::HashMap<String, &str> = p
+            .modules
+            .iter()
+            .map(|(m, path, _)| {
+                (
+                    path.strip_prefix(&p.root)
+                        .unwrap_or(path)
+                        .to_string_lossy()
+                        .replace('\\', "/"),
+                    m.as_str(),
+                )
+            })
+            .collect();
+        files.retain(|(rel, _)| match path_to_mod.get(rel) {
+            Some(m) => keep.contains(&m.to_string()),
+            None => true,
+        });
+    }
     let mut buf = Vec::new();
     buf.extend_from_slice(&(files.len() as u32).to_le_bytes());
     for (rel, path) in &files {
@@ -79,22 +112,47 @@ pub fn pack(p: &crate::project::Project) -> Result<Vec<u8>, String> {
     Ok(buf)
 }
 
-/// Full appended section: archive + length footer.
-pub fn pack_section(p: &crate::project::Project) -> Result<Vec<u8>, String> {
-    let archive = pack(p)?;
-    let mut out = Vec::with_capacity(archive.len() + FOOTER_LEN);
+/// Full appended section: archive + length footer + license section.
+/// §18.4: the copyright header/license travels with the artifact as its
+/// own trailing comment section inside native binaries. Layout:
+/// `[archive][u64 archive_len][ZAPP][u64 lic_len][lic][ZLIC]`.
+pub fn pack_section(
+    p: &crate::project::Project,
+    keep: Option<&std::collections::HashSet<String>>,
+) -> Result<Vec<u8>, String> {
+    let archive = pack(p, keep)?;
+    let mut out = Vec::with_capacity(archive.len() + FOOTER_LEN + 128);
     out.extend_from_slice(&archive);
     out.extend_from_slice(&(archive.len() as u64).to_le_bytes());
     out.extend_from_slice(MAGIC);
+    // §18.4 license section — best effort: a project without a
+    // recognizable LICENSE still builds (the archive carries LICENSE
+    // itself; this section carries the stamped header)
+    if let Ok(lic) = crate::fmt::header_text(&p.root) {
+        out.extend_from_slice(&(lic.len() as u64).to_le_bytes());
+        out.extend_from_slice(lic.as_bytes());
+        out.extend_from_slice(LIC_MAGIC);
+    }
     Ok(out)
 }
 
 /// Locate an embedded project archive at the tail of `data`.
 /// Returns the archive bytes (count+files, no footer) if present.
 pub fn find_embedded(data: &[u8]) -> Option<Vec<u8>> {
-    // footer may sit at EOF (unsigned) or before a 100-byte ZAPR trailer
+    // footer may sit at EOF (unsigned) or before a 100-byte ZAPR trailer;
+    // a ZLIC license section (§18.4) may sit after the ZAPP footer in
+    // both cases
     for back in [0usize, SIG_TRAILER_LEN] {
-        let end = data.len().checked_sub(back)?;
+        let mut end = data.len().checked_sub(back)?;
+        if end >= LIC_FOOTER_LEN && &data[end - 4..] == LIC_MAGIC {
+            let llen = u64::from_le_bytes(
+                data[end - LIC_FOOTER_LEN..end - 4].try_into().ok()?,
+            ) as usize;
+            if llen > end - LIC_FOOTER_LEN {
+                continue;
+            }
+            end -= LIC_FOOTER_LEN + llen;
+        }
         if end < FOOTER_LEN {
             continue;
         }
@@ -162,6 +220,7 @@ pub fn extract(archive: &[u8], dir: &Path) -> Result<(), String> {
 }
 
 /// Cache dir for an extracted embedded project, keyed by archive hash.
+#[cfg(not(target_os = "wasi"))]
 pub fn extract_dir(archive: &[u8]) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();

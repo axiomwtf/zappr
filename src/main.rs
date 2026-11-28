@@ -14,6 +14,9 @@ mod project;
 mod uiruntime;
 mod value;
 
+mod astcache;
+mod fold;
+
 use std::path::Path;
 use std::process::ExitCode;
 
@@ -63,11 +66,18 @@ fn dispatch(cmd: &str, rest: &[String]) -> Result<(), String> {
         "verify" => cmd_verify(rest),
         "copyright" => cmd_copyright(rest),
         "__hostblob" => {
-            let mut it = rest.iter();
-            let target = it.next().map(String::as_str).unwrap_or("");
-            let file = it.next().map(String::as_str).unwrap_or("");
-            codegen::make_host_blob(target, file)
-                .map(|_| ())
+            #[cfg(unix)]
+            {
+                let mut it = rest.iter();
+                let target = it.next().map(String::as_str).unwrap_or("");
+                let file = it.next().map(String::as_str).unwrap_or("");
+                codegen::make_host_blob(target, file)
+                    .map(|_| ())
+            }
+            #[cfg(not(unix))]
+            {
+                Err("__hostblob is a maintainer command — run it with the zap builder binary".into())
+            }
         }
         other => cmd_custom(other, rest),
     }
@@ -87,12 +97,15 @@ fn cmd_custom(cmd: &str, rest: &[String]) -> Result<(), String> {
         return Err(format!("unknown command `{cmd}` — see `zap --help`"));
     }
     let mut vm = project::vm_for(&p)?;
+    // §19.2: custom zap CLI commands run with build privileges — the live
+    // val: tree is reachable and writes persist back into Zappr.yaml
+    vm.build_privileges = true;
     // parse each cli file; find a fn named `cmd`
     for rel in &p.config.cli {
         let path = p.root.join(rel);
         let src = std::fs::read_to_string(&path)
             .map_err(|e| format!("cli file {}: {e}", path.display()))?;
-        let prog = parser::parse(&src).map_err(|e| {
+        let prog = astcache::parse_cached(&src).map_err(|e| {
             format!("{}:{}:{}: parse error: {}", path.display(), e.line, e.col, e.msg)
         })?;
         if !prog.items.iter().any(|it| {
@@ -164,6 +177,7 @@ fn value_to_yval(v: &crate::value::Value) -> crate::config::YVal {
     match v {
         crate::value::Value::Str(s) => YVal::Str(s.lock().unwrap().clone()),
         crate::value::Value::Int(i) => YVal::Int(*i as i64),
+        crate::value::Value::BigInt(b) => YVal::Int(b.to_i128().unwrap_or(i64::MAX as i128) as i64),
         crate::value::Value::Float(f) => YVal::Float(*f),
         crate::value::Value::Bool(b) => YVal::Bool(*b),
         crate::value::Value::List(l) => {

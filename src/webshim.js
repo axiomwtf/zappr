@@ -10,11 +10,19 @@
   const TITLE = "__ZAP_TITLE__";
 
   const outEl = document.getElementById("out");
-  const log = (s, err) => {
+  // Seamless web GUI (§18.1): nothing prints to the page unless it
+  // errors — plain logs go to the console, warnings to console.warn.
+  const showError = (s) => {
+    outEl.style.cssText =
+      "position:fixed;inset:0;display:block;z-index:9;background:#111;" +
+      "color:#f66;font:14px/1.5 monospace;padding:1em;white-space:pre-wrap;overflow:auto";
     const d = document.createElement("div");
-    if (err) d.style.color = "#f66";
     d.textContent = s;
     outEl.appendChild(d);
+  };
+  const log = (s, err) => {
+    if (err) showError(s);
+    else console.log(s);
   };
 
   /* ---------------- WASI preview1 shim ---------------- */
@@ -26,7 +34,7 @@
     NOTDIR: 54, NOTEMPTY: 55, NOTCAPABLE: 76, ACCES: 2,
   };
 
-  function makeWasi(argv) {
+  function makeWasi(argv, envs) {
     let inst = null;
     const dv = () => new DataView(inst.exports.memory.buffer);
     const u8 = () => new Uint8Array(inst.exports.memory.buffer);
@@ -101,8 +109,9 @@
         let off = bufp;
         argv.forEach((a, i) => {
           const b = enc.encode(a);
-          d.setUint32(argvp + i * 8, off, true);
-          d.setUint32(argvp + i * 8 + 4, b.length, true);
+          // preview1 argv is a plain u32 pointer array (unlike fd_write's
+          // iovec {ptr,len} pairs) — 4 bytes per entry, strings in argv_buf
+          d.setUint32(argvp + i * 4, off, true);
           u8().set(b, off);
           u8()[off + b.length] = 0;
           off += b.length + 1;
@@ -110,11 +119,24 @@
         return E.SUCCESS;
       },
       environ_sizes_get(ec, eb) {
-        dv().setUint32(ec, 0, true);
-        dv().setUint32(eb, 0, true);
+        dv().setUint32(ec, envs.length, true);
+        let n = 0;
+        for (const e of envs) n += enc.encode(e).length + 1;
+        dv().setUint32(eb, n, true);
         return E.SUCCESS;
       },
-      environ_get() { return E.SUCCESS; },
+      environ_get(ep, bufp) {
+        const d = dv();
+        let off = bufp;
+        envs.forEach((e, i) => {
+          const b = enc.encode(e);
+          d.setUint32(ep + i * 4, off, true);
+          u8().set(b, off);
+          u8()[off + b.length] = 0;
+          off += b.length + 1;
+        });
+        return E.SUCCESS;
+      },
       clock_time_get(id, _prec, retp) {
         const now =
           id === 1 ? BigInt(Math.floor(performance.now() * 1e6))
@@ -418,7 +440,10 @@
     errBuf += t;
     let i;
     while ((i = errBuf.indexOf("\n")) >= 0) {
-      log(errBuf.slice(0, i), true);
+      const line = errBuf.slice(0, i);
+      // only errors surface in the page — warnings are console-only
+      if (/runtime error|panic|unreachable|error:/i.test(line)) log(line, true);
+      else console.warn(line);
       errBuf = errBuf.slice(i + 1);
     }
   }
@@ -449,8 +474,9 @@
     return b;
   }
 
-  // find the `zappr` custom section payload (the packed project archive)
-  function extractProject(wasmBytes) {
+  // find a custom section payload by name (the packed project archive
+  // rides in `zappr`)
+  function extractSection(wasmBytes, want) {
     let p = 8; // skip magic + version
     while (p < wasmBytes.length) {
       const id = wasmBytes[p++];
@@ -462,7 +488,7 @@
         const nl = r[0]; p = r[1];
         const nm = new TextDecoder().decode(wasmBytes.subarray(p, p + nl));
         p += nl;
-        if (nm === "zappr") {
+        if (nm === want) {
           return wasmBytes.slice(p, end);
         }
       }
@@ -471,26 +497,49 @@
     return null;
   }
 
+  function extractProject(wasmBytes) {
+    return extractSection(wasmBytes, "zappr");
+  }
+
   /* ---------------- web GUI (canvas backend) ----------------
    * The wasm host can't block on a native loop, so ui.run attaches
-   * the marshalled tree and returns; from here JS owns the loop:
-   * pointer events are fed in, zap_gui_step renders a frame per
-   * animation frame, and damage rects go straight to putImageData. */
+   * the marshalled tree and returns; from here JS owns the loop —
+   * strictly as plumbing: pointer events in, damage rects out.
+   * Fonts, glyphs, text, selection and cursor rules are all Rust
+   * (guifont.rs / wasi_gui.rs); nothing of the app runs here. */
 
   function startGui(ex) {
-    const packed = ex.zap_gui_size();
-    const w = Number(packed & 0xffffffffn);
-    const h = Number(packed >> 32n);
+    // §18.1: the canvas is the page. The Rust engine owns everything —
+    // this glue feeds pointer events, uploads damage rects, mirrors
+    // the engine-finalized selection to the clipboard.
+    let packed = ex.zap_gui_size();
+    let w = Number(packed & 0xffffffffn);
+    let h = Number(packed >> 32n);
+    document.documentElement.style.cssText = "margin:0;padding:0;overflow:hidden;background:#000";
+    document.body.style.cssText = "margin:0;overflow:hidden;background:#000";
+    outEl.style.display = "none";
     const cv = document.createElement("canvas");
-    cv.width = w;
-    cv.height = h;
+    // viewport units, not %: html/body scroll quirks cannot shrink it
     cv.style.cssText =
-      "display:block;margin:1em auto;image-rendering:pixelated;" +
-      "max-width:96vw;max-height:80vh;background:#000;cursor:default";
+      "position:fixed;top:0;left:0;width:100vw;height:100vh;display:block;background:#000";
     document.body.appendChild(cv);
     const ctx = cv.getContext("2d");
-    const img = ctx.createImageData(w, h);
-    const px = img.data;
+    let img = null;
+    const fit = () => {
+      // CSS-pixel framebuffer (the approved look): the browser upscales
+      // on hidpi, sizes stay correct
+      const nw = window.innerWidth;
+      const nh = window.innerHeight;
+      if (nw === w && nh === h && img) return;
+      w = nw;
+      h = nh;
+      cv.width = w;
+      cv.height = h;
+      if (typeof ex.zap_gui_resize === "function") ex.zap_gui_resize(w, h);
+      img = ctx.createImageData(w, h);
+    };
+    fit();
+    window.addEventListener("resize", fit);
     const toFb = (e) => {
       const r = cv.getBoundingClientRect();
       return [
@@ -508,11 +557,24 @@
     window.addEventListener("mouseup", (e) => {
       const p = toFb(e); ex.zap_gui_feed(p[0], p[1], 2);
     });
+    // cursor: the engine decides (0 arrow, 1 hand) — CSS mirror only
+    let lastCur = -1;
+    // selection: the engine finalizes drags and bumps a sequence when
+    // its exported UTF-8 text changes; copy it on change
+    let lastSel = -1;
     const pump = () => {
+      if (typeof ex.zap_gui_cursor === "function") {
+        const cur = ex.zap_gui_cursor();
+        if (cur !== lastCur) {
+          cv.style.cursor = cur === 1 ? "pointer" : "default";
+          lastCur = cur;
+        }
+      }
       const n = ex.zap_gui_step();
       if (n > 0) {
         const fb = ex.zap_gui_fb();
         const u32 = new Uint32Array(ex.memory.buffer, fb, w * h);
+        const px = img.data;
         for (let i = 0, o = 0; i < u32.length; i++, o += 4) {
           const v = u32[i];
           px[o] = (v >> 16) & 255;     // R
@@ -527,10 +589,21 @@
           ctx.putImageData(img, 0, 0, du[o], du[o + 1], du[o + 2], du[o + 3]);
         }
       }
+      if (typeof ex.zap_gui_selection_seq === "function") {
+        const seq = ex.zap_gui_selection_seq();
+        if (seq !== lastSel) {
+          lastSel = seq;
+          const len = ex.zap_gui_selection_len();
+          if (len > 0) {
+            const b = new Uint8Array(ex.memory.buffer, ex.zap_gui_selection_ptr(), len);
+            const t = new TextDecoder().decode(b);
+            if (t) navigator.clipboard.writeText(t).catch(() => {});
+          }
+        }
+      }
       requestAnimationFrame(pump);
     };
     requestAnimationFrame(pump);
-    log("gui mode: " + w + "x" + h + " canvas");
   }
 
   /* ---------------- boot ---------------- */
@@ -559,7 +632,7 @@
         argv.push(location.pathname);
       }
 
-      const shim = makeWasi(argv);
+      const shim = makeWasi(argv, ["ZAP_GUI_SIZE=" + window.innerWidth + "x" + window.innerHeight]);
       const imports = { wasi_snapshot_preview1: shim.wasi };
       const mod = await WebAssembly.compile(bytes);
       const instance = await WebAssembly.instantiate(mod, imports);
@@ -572,7 +645,7 @@
         instance.exports._start();
       } catch (e) {
         if (e && e.zapExit !== undefined) {
-          log("[exit " + e.zapExit + "]");
+          log("[exit " + e.zapExit + "]", true);
         } else {
           throw e;
         }

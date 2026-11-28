@@ -55,9 +55,19 @@ https://github.com/mstorsjo/llvm-mingw/releases (ucrt ubuntu-22.04-x86_64)"; exi
         ar rcs "$LIBDIR/libgcc_eh.a"
         rm -rf "$TMP"
     fi
-    RUSTFLAGS="-C panic=abort -C debuginfo=1" PATH="$MROOT/bin:$PATH" \
+    RUSTFLAGS="-C panic=abort" PATH="$MROOT/bin:$PATH" \
         cargo build --release --bin zap \
         --target x86_64-pc-windows-gnu --target-dir "$CACHE/zap-host-target"
     "$ZAP" __hostblob windows "$CACHE/zap-host-target/x86_64-pc-windows-gnu/release/zap.exe"
     echo "blob: windows-gnu.exe"
+fi
+
+# The zap binary embeds the blobs via include_bytes! at compile time, so a
+# binary built before stamping still carries the previous blobs. Rebuild
+# once after stamping so the shipped binary embeds what was just stamped.
+# Re-stamping is not needed: src/hosts is excluded from the fingerprint,
+# so this converges after one rebuild.
+if [ "$want" != linux ]; then
+    touch src/codegen.rs
+    cargo build --release
 fi

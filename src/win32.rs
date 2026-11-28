@@ -132,7 +132,7 @@ struct BitmapInfoHeader {
 struct BitmapInfo { header: BitmapInfoHeader, colors: [u32; 3] }
 
 const WS_OVERLAPPEDWINDOW: u32 = 0x00CF_0000;
-const WS_VISIBLE: u32 = 0x0100_0000;
+const WS_VISIBLE: u32 = 0x1000_0000;
 const CW_USEDEFAULT: i32 = 0x8000_0000u32 as i32;
 const GWLP_USERDATA: i32 = -21;
 const WM_DESTROY: u32 = 0x0002;
@@ -326,19 +326,30 @@ impl TextOut for GdiText<'_> {
             if ok != 0 { (sz.cx, sz.cy) } else { (s.len() as i32 * px / 2, px + px / 3) }
         }
     }
-    fn blit(&self, g: &mut Gui) {
+    fn blit(&self, g: &mut Gui) -> Vec<(u32, u32, u32, u32)> {
+        let mut rects = Vec::new();
         unsafe {
             for TextOp { x, y, s, color, fam, px } in g.texts.drain(..) {
                 let hf = self.font_for(&fam, px);
+                let mut tw = (s.chars().count() as i32 * px) / 2;
+                let th = px + px / 3;
                 if !hf.is_null() {
                     let _ = SelectObject(self.hdc, hf as Hgdiobj);
+                    let wtxt = w16(&s);
+                    let mut sz = SizeW::default();
+                    if GetTextExtentPoint32W(self.hdc, wtxt.as_ptr(),
+                        s.chars().count() as i32, &mut sz) != 0 && sz.cx > 0 {
+                        tw = sz.cx;
+                    }
                 }
                 let _ = SetTextColor(self.hdc, rgb_to_colorref(color));
                 let wtxt = w16(&s);
                 let _ = ExtTextOutW(self.hdc, x, y, 0, ptr::null(),
                     wtxt.as_ptr(), s.chars().count() as u32, ptr::null());
+                rects.push((x as u32, y as u32, tw as u32, th as u32));
             }
         }
+        rects
     }
 }
 
@@ -361,7 +372,7 @@ pub fn open(win: &ZUiC, efficient: bool) -> Result<Option<(Box<WinConn>, Gui)>, 
             wnd_extra: 0,
             inst,
             icon: ptr::null_mut(),
-            cursor: LoadCursorW(inst, IDC_ARROW),
+            cursor: LoadCursorW(ptr::null_mut(), IDC_ARROW),
             background: ptr::null_mut(),
             menu: ptr::null(),
             class: class.as_ptr(),
@@ -436,8 +447,11 @@ pub fn render(c: &mut WinConn, g: &mut Gui, root: *mut ZUiC) {
     }
     let engine = GdiText { hdc: c.memdc, fonts: &c.fonts };
     layout_paint(g, root, &engine);
-    engine.blit(g);
+    // shapes land in g.fb; copy fb into the DIB first, then GDI draws the
+    // text over it — text lives outside the fb, so the copy must not
+    // follow it, and its rects join the damage set (fb diff can't see it)
     blit_fb(c, g);
+    let text_rects = engine.blit(g);
     unsafe {
         let dst = GetDC(c.hwnd);
         if !dst.is_null() {
@@ -447,7 +461,8 @@ pub fn render(c: &mut WinConn, g: &mut Gui, root: *mut ZUiC) {
                 if c.prev.len() != w * h {
                     c.prev = vec![0; w * h];
                 }
-                let damage = super::diff_damage(&g.fb, &c.prev, w, h);
+                let mut damage = super::diff_damage(&g.fb, &c.prev, w, h);
+                damage.extend(text_rects);
                 present_damage(c, dst, &damage);
                 c.prev.clear();
                 c.prev.extend_from_slice(&g.fb);

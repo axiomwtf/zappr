@@ -136,27 +136,38 @@ fn build_cache_key(p: &Project, target: &str, release: bool) -> u64 {
 /// copied away from the source tree. Host blobs under src/hosts/ are
 /// excluded from the hash (they are outputs, and hashing them would
 /// make regeneration unstable).
+#[cfg(unix)]
 fn src_fingerprint() -> u64 {
     env!("ZAP_SRC_FP").parse().unwrap_or(0)
 }
 
 /* ---------- prebuilt host blobs (zero-toolchain builds) ---------- */
 //
-// `zap build` never needs a cross toolchain: the wasm and windows
-// hosts ship inside the zap binary as stamped blobs under src/hosts/.
-// A blob is `<host bytes> + u64 src_fingerprint + "ZAH1"`; when the
-// fingerprint matches the running sources it is used verbatim,
-// otherwise codegen falls back to a real cross-compile (which needs
-// rustup target stds + llvm-mingw for windows). Regenerate blobs with
-// `zap __hostblob <target>` on a machine that has the toolchains.
+// `zap build` never compiles anything and never runs an external
+// compiler: it stamps the project archive onto host binaries that ship
+// inside the zap binary as stamped blobs under src/hosts/. A blob is
+// `<host bytes> + u64 src_fingerprint + "ZAH1"`. If the fingerprint
+// does not match the running sources, `zap build` fails with a message
+// telling the maintainer to regenerate and commit the blobs with
+// `zap __hostblob <target>` (see tools/make-host-blobs.sh).
 
+#[cfg(unix)]
 const BLOB_MAGIC: &[u8; 4] = b"ZAH1";
+
+// The blobs live only in the builder binary (unix). Host binaries built
+// from this same crate (windows-gnu, wasm32-wasip1) must NOT embed them:
+// each blob is a full host binary, so embedding would recurse — every
+// restamp would grow the host binaries by the previous blob sizes.
+#[cfg(unix)]
 const HOST_LINUX_BLOB: &[u8] = include_bytes!("hosts/linux-x86_64");
+#[cfg(unix)]
 const HOST_WIN_BLOB: &[u8] = include_bytes!("hosts/windows-gnu.exe");
+#[cfg(unix)]
 const HOST_WASM_BLOB: &[u8] = include_bytes!("hosts/wasm32-wasip1.wasm");
 
 /// Extract host bytes from a stamped blob when its fingerprint
 /// matches the current sources.
+#[cfg(unix)]
 fn stamped_blob(blob: &[u8]) -> Option<Vec<u8>> {
     let n = blob.len();
     if n < 12 || &blob[n - 4..] != BLOB_MAGIC {
@@ -179,6 +190,7 @@ fn host_bytes(target: &str) -> Result<Vec<u8>, String> {
         std::fs::read(&exe).map_err(|e| format!("cannot read {}: {e}", exe.display()))
             .map_err(|e| format!("{what}: {e}"))
     };
+    #[cfg(unix)]
     match target {
         "linux" | "linux-x86_64" => {
             if cfg!(target_os = "linux") {
@@ -205,6 +217,12 @@ fn host_bytes(target: &str) -> Result<Vec<u8>, String> {
         }
         _ => Err(format!("no host binary for target {target}")),
     }
+    #[cfg(not(unix))]
+    match target {
+        "windows" | "windows-x86_64" => current_exe("windows host"),
+        _ => Err(format!("no host binary for target {target} — \
+                          build artifacts with the zap builder binary")),
+    }
 }
 
 /// Stamp a prebuilt host binary into src/hosts/ with the current source
@@ -214,6 +232,7 @@ fn host_bytes(target: &str) -> Result<Vec<u8>, String> {
 /// themselves is repo maintenance, done with cargo by the script in
 /// `tools/make-host-blobs.sh` on a machine with the cross toolchains.
 /// Maintainer command: `zap __hostblob <linux|windows|web> <host-file>`.
+#[cfg(unix)]
 pub fn make_host_blob(target: &str, file: &str) -> Result<PathBuf, String> {
     let bytes = std::fs::read(file)
         .map_err(|e| format!("cannot read host binary {file}: {e}"))?;
@@ -236,6 +255,7 @@ pub fn make_host_blob(target: &str, file: &str) -> Result<PathBuf, String> {
 
 /* ---------------- web target (wasm32-wasip1) ---------------- */
 
+#[cfg(unix)]
 fn u32leb(n: u32) -> Vec<u8> {
     let mut n = n;
     let mut out = Vec::new();
@@ -252,7 +272,10 @@ fn u32leb(n: u32) -> Vec<u8> {
 fn build_inner(p: &Project, _vm: &mut Vm, target: &str, _release: bool, out: &Path) -> Result<(), String> {
     let is_web = matches!(target, "web" | "wasm" | "wasm32");
     if is_web {
-        return build_web(p, out);
+        #[cfg(unix)]
+        { return build_web(p, out); }
+        #[cfg(not(unix))]
+        { return Err("web artifacts are built by the zap builder binary".into()); }
     }
     let supported = matches!(target, "linux" | "linux-x86_64" | "windows" | "windows-x86_64");
     if !supported {
@@ -266,9 +289,16 @@ fn build_inner(p: &Project, _vm: &mut Vm, target: &str, _release: bool, out: &Pa
         return Err("no `main` module with a `main` fn found".into());
     }
 
-    // artifact = host binary + appended project archive
+    // artifact = host binary + appended project archive — only reachable
+    // modules ride (§12.2, §21: binary size = sum of what you called)
+    let reachable_modules: HashSet<String> = p
+        .modules
+        .iter()
+        .filter(|(m, _, _)| reachable.iter().any(|f| f.starts_with(&format!("{m}."))))
+        .map(|(m, _, _)| m.clone())
+        .collect();
     let mut bytes = host_bytes(target)?;
-    let section = pack::pack_section(p)?;
+    let section = pack::pack_section(p, Some(&reachable_modules))?;
     bytes.extend_from_slice(&section);
 
     // sign the artifact (§18.2) — trailer keeps the binary directly runnable
@@ -296,10 +326,23 @@ fn build_inner(p: &Project, _vm: &mut Vm, target: &str, _release: bool, out: &Pa
 
 /// Web target (§18.1): the zap host compiled to wasm32-wasip1, with the
 /// packed project archive embedded as a `zappr` custom section (legal
-/// anywhere in a wasm module, ignored by engines). Emits `<name>.wasm`
-/// plus `<name>.html`, a self-contained loader carrying a minimal WASI
+/// anywhere in a wasm module, ignored by engines). Emits `app.wasm`
+/// plus `404.html`, a self-contained loader carrying a minimal WASI
 /// preview1 shim over an in-memory filesystem.
+#[cfg(unix)]
 fn build_web(p: &Project, out: &Path) -> Result<(), String> {
+    // reachability (§12.2): only called code rides in the archive
+    let graph = CallGraph::build(p.modules.iter().map(|(m, _, prog)| (m.as_str(), prog)));
+    let reachable: HashSet<String> = graph.reachable_from_main();
+    if reachable.is_empty() {
+        return Err("no `main` module with a `main` fn found".into());
+    }
+    let reachable_modules: HashSet<String> = p
+        .modules
+        .iter()
+        .filter(|(m, _, _)| reachable.iter().any(|f| f.starts_with(&format!("{m}."))))
+        .map(|(m, _, _)| m.clone())
+        .collect();
     // the wasm host ships prebuilt inside the zap binary. `zap build`
     // never runs a cross compiler — if the blob is stale, regenerate it
     // with `zap __hostblob web` (maintainer) and commit it.
@@ -311,7 +354,7 @@ fn build_web(p: &Project, out: &Path) -> Result<(), String> {
 
     // embed the project archive as a `zappr` custom section right after
     // the 8-byte wasm header; valid position for custom sections.
-    let archive = pack::pack(p)?;
+    let archive = pack::pack(p, Some(&reachable_modules))?;
     let name = b"zappr";
     let mut payload_len = u32leb(name.len() as u32);
     payload_len.extend_from_slice(name);
@@ -335,6 +378,10 @@ fn build_web(p: &Project, out: &Path) -> Result<(), String> {
         lsec.extend_from_slice(&lpay);
         artifact.extend_from_slice(&lsec);
     }
+    // fonts ride in the archive as plain assets (§18.1): pack.rs ships
+    // non-source files, and the Rust font engine (guifont.rs) reads
+    // them from the project root at runtime — no browser fonts, no
+    // loader text logic.
     artifact.extend_from_slice(&wasm[8..]);
 
     // sign (§18.2): trailer is stripped by the html loader before compile
@@ -347,19 +394,19 @@ fn build_web(p: &Project, out: &Path) -> Result<(), String> {
     } else {
         artifact
     };
-    // §18.1: the web target is exactly two files — <name>.wasm + <name>.html.
+    // §18.1: the web target is exactly two files — app.wasm + 404.html.
+    // The name is fixed so the loader (identical bytes for every project)
+    // can fetch a relative app.wasm from any static host.
     let dir = out.parent().unwrap_or_else(|| Path::new(".")).to_path_buf();
-    let base = p
-        .config
-        .name
-        .clone()
-        .unwrap_or_else(|| "app".into());
-    let wasm_path = dir.join(format!("{base}.wasm"));
-    let html_path = dir.join(format!("{base}.html"));
+    let wasm_path = dir.join("app.wasm");
+    // §1: web output is `app.wasm + 404.html` — the loader is served
+    // as 404.html so static hosts (GitHub Pages) hand it every unmatched
+    // path, making location.pathname the real deep-link route (§16.3).
+    let html_path = dir.join("404.html");
     std::fs::write(&wasm_path, &artifact)
         .map_err(|e| format!("cannot write {}: {e}", wasm_path.display()))?;
 
-    let wasm_name = format!("{base}.wasm");
+    let wasm_name = "app.wasm";
     let title = p.config.name.clone().unwrap_or_else(|| "zap app".into());
     // §18.4: the license rides as a comment in the web artifact
     let lic_comment = std::fs::read_to_string(p.root.join("LICENSE"))

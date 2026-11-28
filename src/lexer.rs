@@ -283,9 +283,30 @@ impl<'a> Lexer<'a> {
                         None => return self.err("unterminated string literal"),
                     }
                 }
-                Some(c) => {
+                Some(c) if c < 0x80 => {
                     s.push(c as char);
                     self.bump();
+                }
+                Some(c) => {
+                    // UTF-8: the lexer walks bytes — copy the whole code
+                    // point, never byte-per-char (mojibake otherwise)
+                    let n = match c {
+                        0xC0..=0xDF => 2,
+                        0xE0..=0xEF => 3,
+                        0xF0..=0xF7 => 4,
+                        _ => 1,
+                    };
+                    let start = self.pos;
+                    for _ in 0..n {
+                        if self.peek().is_none() {
+                            return self.err("unterminated string literal");
+                        }
+                        self.bump();
+                    }
+                    match std::str::from_utf8(&self.src[start..start + n]) {
+                        Ok(valid) => s.push_str(valid),
+                        Err(_) => s.push('\u{fffd}'),
+                    }
                 }
             }
         }
