@@ -333,6 +333,13 @@ pub struct WConn {
     /// A new one is requested on every commit; wait_frame blocks on it.
     frame_cb: WlProxy,
     frame_done: bool,
+    /// cursor surfaces [arrow, hand], pre-attached to theme images
+    cur_sfc: [WlProxy; 2],
+    cursor_img: [Option<CursorImg>; 2],
+    /// serial of the last pointer enter/leave — set_cursor needs one
+    enter_serial: u32,
+    /// which cursor is active: 0 arrow, 1 hand
+    cursor_name: usize,
     pool_fd: c_int,
     pub mouse: (i32, i32),
     pub mouse_down: bool,
@@ -376,7 +383,15 @@ unsafe extern "C" fn seat_name(_d: *mut c_void, _s: WlProxy, _n: *const c_char) 
 
 fn fixed(v: i32) -> i32 { v >> 8 }
 
-unsafe extern "C" fn ptr_enter(_d: *mut c_void, _p: WlProxy, _serial: u32, _sf: WlProxy, _x: i32, _y: i32) {}
+unsafe extern "C" fn ptr_enter(d: *mut c_void, _p: WlProxy, serial: u32, _sf: WlProxy, _x: i32, _y: i32) {
+    let c = unsafe { &mut *(d as *mut WConn) };
+    c.enter_serial = serial;
+    // default arrow the moment the pointer enters; the pump refines to
+    // hand over clickable elements. Without an explicit set_cursor the
+    // compositor keeps whatever it last showed (resize arrows on kwin).
+    c.cursor_name = 0;
+    cursor_apply(c, 0);
+}
 unsafe extern "C" fn ptr_leave(_d: *mut c_void, _p: WlProxy, _s: u32, _sf: WlProxy) {}
 unsafe extern "C" fn ptr_motion(d: *mut c_void, _p: WlProxy, _t: u32, x: i32, y: i32) {
     let c = unsafe { &mut *(d as *mut WConn) };
@@ -430,6 +445,113 @@ unsafe extern "C" fn xtl_caps(_d: *mut c_void, _t: WlProxy, _c: *mut c_void) {}
 
 const SHM_ARGB8888: u32 = 0;
 const SHM_XRGB8888: u32 = 1;
+
+/* ---- cursors: parse theme XCursor files, no libXcursor ---- */
+
+struct CursorImg { w: u32, h: u32, hx: u32, hy: u32 }
+
+fn cursor_file(names: &[&str]) -> Option<Vec<u8>> {
+    let mut themes: Vec<String> = Vec::new();
+    if let Ok(t) = std::env::var("XCURSOR_THEME") {
+        if !t.is_empty() { themes.push(t); }
+    }
+    themes.push("default".into());
+    for t in &themes {
+        for n in names {
+            let p = format!("/usr/share/icons/{t}/cursors/{n}");
+            if let Ok(d) = std::fs::read(&p) { return Some(d); }
+        }
+    }
+    None
+}
+
+/// XCursor file: "Xcur" magic, header (16 bytes), then ntoc TOC entries of
+/// 12 bytes (type 0xfffd0002 = image, size, offset). At the offset: chunk
+/// header (12) + version, width, height, xhot, yhot, delay (24) + w*h ARGB.
+fn parse_xcur(data: &[u8]) -> Option<(u32, u32, u32, u32, Vec<u32>)> {
+    let rd = |o: usize| -> Option<u32> {
+        let b = data.get(o..o + 4)?;
+        Some(u32::from_le_bytes([b[0], b[1], b[2], b[3]]))
+    };
+    if data.len() < 16 || rd(0)? != 0x72756358 { return None; } // "Xcur" LE
+    let ntoc = rd(12)? as usize;
+    let mut best: Option<(u32, usize)> = None; // (distance from 24px, offset)
+    for i in 0..ntoc {
+        let base = 16 + i * 12;
+        if rd(base)? != 0xfffd0002 { continue; }
+        let size = rd(base + 4)?;
+        let off = rd(base + 8)? as usize;
+        let d = (size as i32 - 24).unsigned_abs();
+        if best.map_or(true, |(bd, _)| d < bd) { best = Some((d, off)); }
+    }
+    let (_d, off) = best?;
+    let w = rd(off + 16)?;
+    let h = rd(off + 20)?;
+    let hx = rd(off + 24)?;
+    let hy = rd(off + 28)?;
+    let n = (w as usize).saturating_mul(h as usize);
+    let po = off + 36;
+    if n == 0 || po + n * 4 > data.len() { return None; }
+    let mut px = vec![0u32; n];
+    for (i, p) in px.iter_mut().enumerate() {
+        let o = po + i * 4;
+        *p = u32::from_le_bytes([data[o], data[o + 1], data[o + 2], data[o + 3]]);
+    }
+    Some((w, h, hx, hy, px))
+}
+
+/// build one cursor surface + shm buffer from a parsed image
+unsafe fn cursor_build(c: &mut WConn, idx: usize, w: u32, h: u32, hx: u32, hy: u32, px: &[u32]) {
+    let stride = (w * 4) as i32;
+    let len = (stride as usize) * h as usize;
+    let fd = unsafe { memfd_create(cs!("zapcur"), 0) };
+    if fd < 0 { return; }
+    if unsafe { ftruncate(fd, len as i64) } != 0 { unsafe { close(fd) }; return; }
+    let m = unsafe { mmap(ptr::null_mut(), len, 3, 1, fd, 0) };
+    if m as isize == -1 { unsafe { close(fd) }; return; }
+    unsafe { ptr::copy_nonoverlapping(px.as_ptr() as *const u8, m as *mut u8, len) };
+    let pool = unsafe { (c.f.marshal_ctor)(c.shm, 0, c.f.i_shm_pool, 1, c.f.i_shm_pool as *const c_void, fd, len as i32) };
+    unsafe { close(fd) }; // compositor dups at marshal time
+    let buf = unsafe { (c.f.marshal_ctor)(pool, 0, c.f.i_buffer, 1, c.f.i_buffer as *const c_void, 0i32, w as i32, h as i32, stride, SHM_ARGB8888) };
+    let sfc = unsafe { (c.f.marshal_ctor)(c.compositor, 0, c.f.i_surface, 4, c.f.i_surface as *const c_void) };
+    unsafe {
+        (c.f.marshal)(sfc, 1, buf, 0i32, 0i32); // attach
+        (c.f.marshal)(sfc, 6);                  // commit
+    }
+    c.cur_sfc[idx] = sfc;
+    c.cursor_img[idx] = Some(CursorImg { w, h, hx, hy });
+}
+
+fn cursor_setup(c: &mut WConn) {
+    if let Some(d) = cursor_file(&["left_ptr"]) {
+        if let Some((w, h, hx, hy, px)) = parse_xcur(&d) {
+            unsafe { cursor_build(c, 0, w, h, hx, hy, &px) };
+        }
+    }
+    if let Some(d) = cursor_file(&["hand2", "hand", "pointer"]) {
+        if let Some((w, h, hx, hy, px)) = parse_xcur(&d) {
+            unsafe { cursor_build(c, 1, w, h, hx, hy, &px) };
+        }
+    }
+}
+
+/// apply cursor idx (0 arrow, 1 hand) with the last pointer serial
+fn cursor_apply(c: &mut WConn, idx: usize) {
+    if idx > 1 || c.cur_sfc[idx].is_null() || c.enter_serial == 0 || c.pointer.is_null() { return; }
+    if let Some(img) = &c.cursor_img[idx] {
+        unsafe {
+            (c.f.marshal)(c.pointer, 0, c.enter_serial, c.cur_sfc[idx], img.hx as i32, img.hy as i32); // set_cursor
+            (c.f.flush)(c.dpy);
+        }
+    }
+}
+
+/// does the element have click handlers? → hand cursor
+unsafe fn clickable(el: *mut ZUiC) -> bool {
+    if el.is_null() { return false; }
+    let h = unsafe { &(*el).handlers };
+    h.tag == Z_LIST && !unsafe { h.u.vec.is_null() } && unsafe { (*h.u.vec).n > 0 }
+}
 
 /// wl_buffer "release" listener user data — marks its slot reusable.
 struct BufCtx {
@@ -535,6 +657,8 @@ pub fn open(win: &ZUiC, efficient: bool) -> Result<Option<(Box<WConn>, Gui)>, St
         click: None, had_press: false, buf_free: [true, true],
         efficient, slot_img: [Vec::new(), Vec::new()], last_slot: usize::MAX,
         frame_cb: ptr::null_mut(), frame_done: false,
+        cur_sfc: [ptr::null_mut(); 2], cursor_img: [None, None],
+        enter_serial: 0, cursor_name: 0,
         pool_fd: -1, mouse: (-1, -1), mouse_down: false, text: None,
     });
 
@@ -591,6 +715,7 @@ pub fn open(win: &ZUiC, efficient: bool) -> Result<Option<(Box<WConn>, Gui)>, St
 
     // text engine
     c.text = ft::init();
+    cursor_setup(&mut c);
 
     if !unsafe { pool_create(&mut *c, w, h) } {
         unsafe { (c.f.disconnect)(c.dpy) };
@@ -871,6 +996,15 @@ pub fn events(c: &mut WConn, g: &mut Gui) -> PumpResult {
     let hov = super::hit_test(g, g.mouse.0, g.mouse.1);
     if hov != g.hover {
         g.hover = hov;
+        // cursor follows hover: hand over clickables, arrow elsewhere
+        let idx = match g.hover {
+            Some(el) => unsafe { clickable(el) as usize },
+            None => 0,
+        };
+        if idx != c.cursor_name {
+            c.cursor_name = idx;
+            cursor_apply(c, idx);
+        }
     }
     let mut clicked = None;
     if let Some((x, y, pressed)) = c.click.take() {
