@@ -12,7 +12,7 @@ use crate::parser::{
 use std::io::Write;
 use std::path::PathBuf;
 
-const CACHE_VERSION: u8 = 3;
+const CACHE_VERSION: u8 = 4;
 
 fn cache_dir() -> Option<PathBuf> {
     Some(std::env::temp_dir().join("zap-cache").join("ast"))

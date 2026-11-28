@@ -537,6 +537,8 @@ main() {
 
 One rule: **mutate an element's property and it updates.** Setting `.text` patches exactly that node in the native renderer. No `getElementById`, no innerHTML, no re-render.
 
+`input` elements are editable: clicking one focuses it, typing edits its `value` prop (backspace deletes), and clicking anything else drops focus. `onInput(el) { ... }` runs after each edit; the trailing block's `event` binding carries the new text, same as `onClick`'s callback param.
+
 Text elements take `font` (family name, resolved by the platform's font stack — fontconfig on Linux, GDI on Windows) and `fontSize` (pixels). Layout props shared by all elements: `width`, `height`, `padding`, `gap`; paint props: `background`, `color`, `border`, `borderColor`, `radius`.
 
 ### 16.2 Rendering law

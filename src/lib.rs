@@ -96,6 +96,10 @@ pub type ZInvokeCb = Option<unsafe extern "C" fn(*const ZValC)>;
 /// Re-marshal the live element tree; returns a fresh root. Called before
 /// every render so prop mutations made by click handlers become visible.
 pub type ZRefreshCb = Option<unsafe extern "C" fn() -> *mut ZUiC>;
+/// Key/text delivery to the focused element: the element plus a
+/// NUL-terminated UTF-8 string: one character per event, or "\x08"
+/// for backspace. Called before the post-event refresh/repaint.
+pub type ZKeyCb = Option<unsafe extern "C" fn(*mut ZUiC, *const c_char)>;
 
 /* ---------- font8x8 (Public Domain, Daniel Hepper) ---------- */
 
@@ -618,22 +622,50 @@ fn layout_paint(g: &mut Gui, root: *mut ZUiC, t: &dyn TextOut) {
     g.laid = laid;
 }
 
-/* ---------- click dispatch ---------- */
+/* ---------- event dispatch ---------- */
 
-unsafe fn fire_click(el: *mut ZUiC, invoke: ZInvokeCb) {
+/// Fire every handler registered for `event` on `el`. Handlers marshal
+/// as (name, func) tuples; a bare Z_FUNC is treated as a click handler.
+unsafe fn fire_handlers(el: *mut ZUiC, event: &str, invoke: ZInvokeCb) {
     let hv = unsafe { &(*el).handlers };
-    if hv.tag == Z_LIST && !unsafe { hv.u.vec.is_null() } {
-        let vec = unsafe { &*hv.u.vec };
-        if !vec.v.is_null() {
-            for i in 0..vec.n {
-                let fv = unsafe { &*vec.v.add(i) };
-                if fv.tag == Z_FUNC {
-                    if let Some(cb) = invoke {
-                        unsafe { cb(&*vec.v.add(i)) };
-                    }
-                }
+    if hv.tag != Z_LIST || unsafe { hv.u.vec.is_null() } {
+        return;
+    }
+    let vec = unsafe { &*hv.u.vec };
+    if vec.v.is_null() {
+        return;
+    }
+    for i in 0..vec.n {
+        let item = unsafe { &*vec.v.add(i) };
+        let (name, fv) = if item.tag == Z_TUPLE && !unsafe { item.u.vec.is_null() } {
+            let p = unsafe { &*item.u.vec };
+            if p.n < 2 || p.v.is_null() {
+                continue;
             }
+            let nm = unsafe { &*p.v.add(0) };
+            let name = if nm.tag == Z_STR {
+                unsafe { zstr(nm.u.s) }.unwrap_or("")
+            } else {
+                ""
+            };
+            (name, unsafe { &*p.v.add(1) })
+        } else {
+            ("click", item)
+        };
+        if name != event || fv.tag != Z_FUNC {
+            continue;
         }
+        if let Some(cb) = invoke {
+            unsafe { cb(fv) };
+        }
+    }
+}
+
+/// Deliver one text-edit event to the bridge (input elements).
+unsafe fn fire_key(el: *mut ZUiC, text: &str, key_cb: ZKeyCb) {
+    let Some(cb) = key_cb else { return };
+    if let Ok(cs) = std::ffi::CString::new(text) {
+        unsafe { cb(el, cs.as_ptr()) };
     }
 }
 
@@ -649,7 +681,7 @@ unsafe fn refresh_root(root: &mut *mut ZUiC, refresh: ZRefreshCb) {
 }
 
 #[unsafe(no_mangle)]
-pub unsafe extern "C" fn zap_gui_run(root: *mut ZUiC, invoke: ZInvokeCb, refresh: ZRefreshCb, efficient: i32, frame_ms: i32) -> i32 {
+pub unsafe extern "C" fn zap_gui_run(root: *mut ZUiC, invoke: ZInvokeCb, refresh: ZRefreshCb, key: ZKeyCb, efficient: i32, frame_ms: i32) -> i32 {
     #[cfg(unix)]
     {
         let Some(win) = (unsafe { root.as_ref() }) else { return 0 };
@@ -668,9 +700,12 @@ pub unsafe extern "C" fn zap_gui_run(root: *mut ZUiC, invoke: ZInvokeCb, refresh
                     }
                     match wayland::events(&mut xc, &mut g) {
                         wayland::PumpResult::Close => break,
-                        wayland::PumpResult::Events(clicked) => {
+                        wayland::PumpResult::Events(clicked, keys) => {
                             if let Some(el) = clicked {
-                                unsafe { fire_click(el, invoke) };
+                                unsafe { fire_handlers(el, "click", invoke) };
+                            }
+                            for (el, text) in keys {
+                                unsafe { fire_key(el, &text, key) };
                             }
                             // every beat: sync VM state into the tree, then
                             // repaint; the pixel diff — not the event —
@@ -695,9 +730,12 @@ pub unsafe extern "C" fn zap_gui_run(root: *mut ZUiC, invoke: ZInvokeCb, refresh
                 loop {
                     match win32::events(&mut xc, &mut g) {
                         win32::PumpResult::Close => break,
-                        win32::PumpResult::Events(clicked) => {
+                        win32::PumpResult::Events(clicked, keys) => {
                             if let Some(el) = clicked {
-                                unsafe { fire_click(el, invoke) };
+                                unsafe { fire_handlers(el, "click", invoke) };
+                            }
+                            for (el, text) in keys {
+                                unsafe { fire_key(el, &text, key) };
                             }
                             unsafe { refresh_root(&mut root, refresh) };
                             win32::render(&mut xc, &mut g, root);
@@ -719,7 +757,7 @@ pub unsafe extern "C" fn zap_gui_run(root: *mut ZUiC, invoke: ZInvokeCb, refresh
     #[cfg(not(any(unix, target_os = "windows")))]
     {
         // no native windowing on this target: headless
-        let _ = (root, invoke, refresh, efficient, frame_ms);
+        let _ = (root, invoke, refresh, key, efficient, frame_ms);
         0
     }
 }

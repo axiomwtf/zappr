@@ -15,8 +15,8 @@ use std::ffi::CString;
 use std::sync::Arc;
 
 use zapgui::{
-    ZInvokeCb, ZPairC, ZRefreshCb, ZUiC, ZValC, ZValU, ZVecC, Z_BOOL, Z_BYTES,
-    Z_FLOAT, Z_FUNC, Z_INT, Z_LIST, Z_NOTHING, Z_STR,
+    ZInvokeCb, ZKeyCb, ZPairC, ZRefreshCb, ZUiC, ZValC, ZValU, ZVecC, Z_BOOL, Z_BYTES,
+    Z_FLOAT, Z_FUNC, Z_INT, Z_LIST, Z_NOTHING, Z_STR, Z_TUPLE,
 };
 use zapgui::zap_gui_run;
 
@@ -26,6 +26,10 @@ static mut HOST_VM: *mut Vm = std::ptr::null_mut();
 thread_local! {
     /// The live UiElement window being rendered; refresh re-marshals it.
     static HOST_EL: RefCell<Option<Arc<Mutex<UiElement>>>> = const { RefCell::new(None) };
+    /// ZUiC pointer → source element, rebuilt on every marshal so key
+    /// events can find the UiElement behind a renderer pointer.
+    static EL_MAP: RefCell<std::collections::HashMap<usize, Arc<Mutex<UiElement>>>> =
+        RefCell::new(std::collections::HashMap::new());
 }
 /// Most recently handed-out ZUiC tree — freed on the next refresh.
 static mut LAST_TREE: *mut ZUiC = std::ptr::null_mut();
@@ -128,12 +132,31 @@ fn el_to_zui(el: &Arc<Mutex<UiElement>>) -> *mut ZUiC {
     } else {
         std::ptr::null_mut()
     };
-    // every stored handler becomes a Z_FUNC in the handlers list —
-    // the renderer fires them all on click (click is the only event)
+    // handlers marshal as (event-name, func) tuples; the renderer
+    // fires only the handlers matching the event that arrived
     let fns: Vec<ZValC> = e
         .handlers
         .iter()
-        .map(|(_, f)| val_to_zvalc(&Value::Func(f.clone())))
+        .map(|(name, f)| {
+            let items = vec![zstr(name), val_to_zvalc(&Value::Func(f.clone()))];
+            let n = items.len();
+            let ptr = if n > 0 {
+                let mut b = items.into_boxed_slice();
+                let p = b.as_mut_ptr();
+                std::mem::forget(b);
+                p
+            } else {
+                std::ptr::null_mut()
+            };
+            ZValC {
+                tag: Z_TUPLE,
+                _pad: 0,
+                aux: 0,
+                u: ZValU {
+                    vec: Box::into_raw(Box::new(ZVecC { v: ptr, n, cap: n })),
+                },
+            }
+        })
         .collect();
     let hn = fns.len();
     let hv_ptr = if hn > 0 {
@@ -156,7 +179,7 @@ fn el_to_zui(el: &Arc<Mutex<UiElement>>) -> *mut ZUiC {
             })),
         },
     };
-    Box::into_raw(Box::new(ZUiC {
+    let p = Box::into_raw(Box::new(ZUiC {
         kind: cstr(&e.kind),
         props: props_ptr,
         pn,
@@ -165,7 +188,17 @@ fn el_to_zui(el: &Arc<Mutex<UiElement>>) -> *mut ZUiC {
         cn,
         ccap: cn,
         handlers,
-    }))
+    }));
+    EL_MAP.with(|m| {
+        m.borrow_mut().insert(p as usize, el.clone());
+    });
+    p
+}
+
+/// Top-level marshal: clears the pointer map, then builds the tree.
+fn marshal(el: &Arc<Mutex<UiElement>>) -> *mut ZUiC {
+    EL_MAP.with(|m| m.borrow_mut().clear());
+    el_to_zui(el)
 }
 
 /* ---------- tree teardown (refresh frees the previous marshal) ---------- */
@@ -270,9 +303,54 @@ unsafe extern "C" fn host_refresh() -> *mut ZUiC {
         if !LAST_TREE.is_null() {
             free_zui(LAST_TREE);
         }
-        let t = el_to_zui(&el);
+        let t = marshal(&el);
         LAST_TREE = t;
         t
+    }
+}
+
+/// Key/text event from the renderer: applies the edit to the focused
+/// input element's `value` prop, then runs its `input` handlers with
+/// the new text. "\x08" is backspace.
+unsafe extern "C" fn host_key(el: *mut ZUiC, text: *const std::os::raw::c_char) {
+    if el.is_null() || text.is_null() {
+        return;
+    }
+    let text = unsafe { std::ffi::CStr::from_ptr(text) }.to_str().unwrap_or("");
+    let arc = EL_MAP.with(|m| m.borrow().get(&(el as usize)).cloned());
+    let Some(el_arc) = arc else { return };
+    let (kind, handlers) = {
+        let e = el_arc.lock().unwrap();
+        (e.kind.clone(), e.handlers.clone())
+    };
+    if kind != "input" {
+        return;
+    }
+    let new = {
+        let mut e = el_arc.lock().unwrap();
+        let cur = match e.get("value") {
+            Some(Value::Str(s)) => s.lock().unwrap().clone(),
+            Some(v) => v.display(),
+            None => String::new(),
+        };
+        let mut chars: Vec<char> = cur.chars().collect();
+        if text == "\u{8}" {
+            chars.pop();
+        } else {
+            chars.extend(text.chars());
+        }
+        let new: String = chars.into_iter().collect();
+        e.set("value", Value::str(new.clone()));
+        new
+    };
+    if unsafe { HOST_VM.is_null() } {
+        return;
+    }
+    let vm = unsafe { &mut *HOST_VM };
+    // §19.1: handler invocation is a ui entry point; sweep cold state
+    vm.prog.ui.lock().unwrap().sweep();
+    for (_, f) in handlers.iter().filter(|(n, _)| n == "input") {
+        let _ = vm.call_gui_func(f, vec![Value::str(new.clone())]);
     }
 }
 
@@ -287,7 +365,7 @@ unsafe extern "C" fn host_invoke(fv: *const ZValC) {
     let hf = unsafe { &*(fnp as *const HostFn) };
     let func = hf.f.clone();
     let vm = unsafe { &mut *HOST_VM };
-    // §19.1: handler invocation is a ui entry point — sweep cold state
+    // §19.1: handler invocation is a ui entry point; sweep cold state
     vm.prog.ui.lock().unwrap().sweep();
     let _ = vm.call_gui_func(&func, vec![Value::Nothing]);
 }
@@ -300,10 +378,11 @@ pub fn run(win: &Arc<Mutex<UiElement>>, vm: *mut Vm, efficient: bool, frame_ms: 
     unsafe {
         HOST_VM = vm;
         HOST_EL.with(|c| *c.borrow_mut() = Some(win.clone()));
-        LAST_TREE = el_to_zui(win);
+        LAST_TREE = marshal(win);
         let cb: ZInvokeCb = Some(host_invoke);
         let rcb: ZRefreshCb = Some(host_refresh);
-        let r = zap_gui_run(LAST_TREE, cb, rcb, efficient as i32, frame_ms as i32);
+        let kcb: ZKeyCb = Some(host_key);
+        let r = zap_gui_run(LAST_TREE, cb, rcb, kcb, efficient as i32, frame_ms as i32);
         free_zui(LAST_TREE);
         LAST_TREE = std::ptr::null_mut();
         HOST_EL.with(|c| *c.borrow_mut() = None);
