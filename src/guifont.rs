@@ -429,7 +429,7 @@ fn flatten_quad(out: &mut Vec<(f32, f32)>, p0: (f32, f32), p1: (f32, f32), p2: (
         let u = 1.0 - t;
         out.push((
             u * u * p0.0 + 2.0 * u * t * p1.0 + t * t * p2.0,
-            u * u * p0.1 + 2.0 * u * t * p1.0 + t * t * p2.0,
+            u * u * p0.1 + 2.0 * u * t * p1.1 + t * t * p2.1,
         ));
     }
 }
@@ -448,24 +448,35 @@ fn emit_contour(pts: &[(f32, f32)], on: &[bool], m: &[f32; 6], out: &mut Vec<Vec
         Some(si) => {
             let start = t(pts[si]);
             path.push(start);
+            // Walk the contour consuming exactly n points: +1 for an
+            // on-curve point or an off-curve control whose successor is
+            // also off-curve, +2 when an off-curve control is closed by
+            // an on-curve point — except when that on-curve point is si
+            // itself (already counted as the start), which closes the
+            // contour for +1. Terminating on `j == si` is wrong: si can
+            // be consumed as a quad endpoint mid-walk, leaving j to
+            // cycle forever (the old capacity-overflow hang) or
+            // truncating the contour into a bogus closing edge.
             let mut j = (si + 1) % n;
-            // j advances +1/+2 mod n deterministically — without a bound
-            // a pathological flag pattern can cycle forever and grow
-            // `path` until allocation fails. 2n steps always suffice:
-            // every contour point is visited at most twice.
-            let mut steps = 0usize;
-            while j != si && steps <= 2 * n {
-                steps += 1;
+            let mut consumed = 1usize; // si itself
+            while consumed < n {
                 if on[j] {
                     path.push(t(pts[j]));
                     j = (j + 1) % n;
+                    consumed += 1;
                 } else {
                     let k = (j + 1) % n;
                     let ctrl = t(pts[j]);
                     let end = if on[k] { t(pts[k]) } else { mid(t(pts[j]), t(pts[k])) };
                     let last = *path.last().unwrap();
                     flatten_quad(&mut path, last, ctrl, end);
-                    j = if on[k] { (k + 1) % n } else { k };
+                    if on[k] {
+                        consumed += if k == si { 1 } else { 2 };
+                        j = (k + 1) % n;
+                    } else {
+                        j = k;
+                        consumed += 1;
+                    }
                 }
             }
             if *path.last().unwrap() != start {
@@ -500,8 +511,13 @@ pub struct FontStore {
 impl FontStore {
     /// load `fonts/*.ttf` from the project root (the archive mount on
     /// wasm; the project dir natively). Sorted for determinism.
+    /// Resolved against the loaded project root — cwd is not the
+    /// project on artifact runs or inside the WASI filesystem.
     pub fn load() -> FontStore {
-        let mut paths: Vec<PathBuf> = std::fs::read_dir("fonts")
+        let dir = crate::project_root()
+            .map(|r| r.join("fonts"))
+            .unwrap_or_else(|| PathBuf::from("fonts"));
+        let mut paths: Vec<PathBuf> = std::fs::read_dir(&dir)
             .map(|rd| {
                 rd.flatten()
                     .map(|e| e.path())

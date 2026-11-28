@@ -625,6 +625,22 @@ impl DirtyClear for ZUiC {
     fn dirty_flag_clear(&mut self) {}
 }
 
+/// The loaded project's root, recorded by the CLI loader for subsystems
+/// that resolve project-relative files outside `Project` (the GUI font
+/// store reads `fonts/*.ttf` lazily inside the renderer).
+static PROJECT_ROOT: std::sync::RwLock<Option<std::path::PathBuf>> =
+    std::sync::RwLock::new(None);
+
+pub fn set_project_root(p: std::path::PathBuf) {
+    if let Ok(mut g) = PROJECT_ROOT.write() {
+        *g = Some(p);
+    }
+}
+
+pub fn project_root() -> Option<std::path::PathBuf> {
+    PROJECT_ROOT.read().ok()?.clone()
+}
+
 #[cfg(target_os = "wasi")]
 mod guifont;
 #[cfg(unix)]
