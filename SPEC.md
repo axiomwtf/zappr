@@ -297,6 +297,7 @@ Flat, verb-first:
 | `args.opts(defaults?)` | parsed options as a map, overlaid on `defaults` (§9.5) |
 | `args.positional()` | non-option arguments, in order |
 | `shell.run(cmd)` | run `cmd`, returns `(stdout, stderr, exitCode)` — stdout is exact bytes, stderr is text, exit code is an `int` (`-1` if killed by a signal). A nonzero exit is data, not an `Err`; only a failed spawn is `Err` (§20) |
+| `file.read(path)` | read a file, returns its contents as `str` (lossy UTF-8) or `Err` on failure. `Err` values expose `.msg` and `.origin` |
 
 **Interpolation is a string-literal feature, not a print feature.** `{expr}` in *any* string literal interpolates from the enclosing scope, compile-time checked — `label.text = "count is {count}"` (§16.1) is the same machinery as `print.fmt`, which is just the flat verb for printing one.
 
