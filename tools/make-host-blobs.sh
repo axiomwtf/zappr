@@ -6,13 +6,11 @@
 # is repo maintenance, done here with cargo (the toolchain that builds
 # zap itself) plus llvm-mingw for the windows-gnu linker.
 #
-# Usage: tools/make-host-blobs.sh            (all three targets)
+# Usage: tools/make-host-blobs.sh            (both targets)
 #        tools/make-host-blobs.sh linux      (just stamps the local binary)
-#        tools/make-host-blobs.sh web
 #        tools/make-host-blobs.sh windows
 #
 # Requirements:
-#   - rustup target wasm32-wasip1 (for web)
 #   - llvm-mingw unpacked at ~/.cache/zap/artifacts/mingw (for windows);
 #     rustc's windows-gnu spec hardcodes -lgcc/-lgcc_eh, which llvm-mingw
 #     does not ship, so this script synthesizes stub archives into the
@@ -31,14 +29,6 @@ want=${1:-all}
 if [ "$want" = linux ] || [ "$want" = all ]; then
     "$ZAP" __hostblob linux "$ZAP"
     echo "blob: linux-x86_64"
-fi
-
-if [ "$want" = web ] || [ "$want" = all ]; then
-    rustup target add wasm32-wasip1 >/dev/null
-    RUSTFLAGS="-C panic=abort" cargo build --release --bin zap \
-        --target wasm32-wasip1 --target-dir "$CACHE/zap-wasm-target"
-    "$ZAP" __hostblob web "$CACHE/zap-wasm-target/wasm32-wasip1/release/zap.wasm"
-    echo "blob: wasm32-wasip1"
 fi
 
 if [ "$want" = windows ] || [ "$want" = all ]; then

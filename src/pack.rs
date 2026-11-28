@@ -35,13 +35,6 @@ pub fn collect_files(p: &crate::project::Project) -> Result<Vec<(String, PathBuf
     let zap_dir = p.root.join("zap");
     collect_dir(&zap_dir, &p.root, &mut out)?;
 
-    // project fonts are runtime assets (§18.1 web GUI, guifont.rs):
-    // fonts/*.ttf must ride in the archive or custom faces never ship
-    let fonts_dir = p.root.join("fonts");
-    if fonts_dir.is_dir() {
-        collect_dir(&fonts_dir, &p.root, &mut out)?;
-    }
-
     // cli: entries are root-relative paths that may live outside zap/
     for rel in &p.config.cli {
         let path = p.root.join(rel);
@@ -220,7 +213,6 @@ pub fn extract(archive: &[u8], dir: &Path) -> Result<(), String> {
 }
 
 /// Cache dir for an extracted embedded project, keyed by archive hash.
-#[cfg(not(target_os = "wasi"))]
 pub fn extract_dir(archive: &[u8]) -> PathBuf {
     use std::hash::{Hash, Hasher};
     let mut h = std::collections::hash_map::DefaultHasher::new();
@@ -235,7 +227,6 @@ pub fn extract_dir(archive: &[u8]) -> PathBuf {
 
 /// Read this executable's tail looking for an embedded project.
 /// Returns the extracted project root when running as an artifact.
-#[cfg(not(target_os = "wasi"))]
 pub fn embedded_project_root() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
     let data = std::fs::read(&exe).ok()?;
@@ -250,19 +241,5 @@ pub fn embedded_project_root() -> Option<PathBuf> {
         extract(&archive, &dir).ok()?;
         std::fs::write(&marker, b"").ok()?;
     }
-    Some(dir)
-}
-
-/// On wasi there is no readable exe and no real filesystem: the web
-/// loader stashes the packed project archive at `/.zap-archive` inside
-/// the WASI filesystem before `_start`, and we extract it to
-/// `/.zap-host`.
-#[cfg(target_os = "wasi")]
-pub fn embedded_project_root() -> Option<PathBuf> {
-    let data = std::fs::read("/.zap-archive").ok()?;
-    let dir = PathBuf::from("/.zap-host");
-    let _ = std::fs::remove_dir_all(&dir);
-    std::fs::create_dir_all(&dir).ok()?;
-    extract(&data, &dir).ok()?;
     Some(dir)
 }

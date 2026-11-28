@@ -1,9 +1,8 @@
-//! UI runtime: native renderer + DOM bridge for web (SPEC §16).
+//! UI runtime: native renderer (SPEC §16).
 //! v1: headless element model — windows/elements are ordinary values,
 //! property mutation marks dirty, `ui.run` drives the frame loop.
-//! The native renderer backend lands with codegen; the DOM bridge with
-//! the wasm target. Element semantics (mutate → update, frame-locked,
-//! lazy dirty tracking) live here so both backends share them.
+//! Element semantics (mutate → update, frame-locked,
+//! lazy dirty tracking) live here so the backends share them.
 
 use std::collections::HashMap;
 use std::sync::Mutex;
