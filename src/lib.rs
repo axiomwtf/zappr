@@ -529,22 +529,25 @@ pub unsafe extern "C" fn zap_gui_run(root: *mut ZUiC, invoke: ZInvokeCb, refresh
             Ok(Some((mut xc, mut g))) => {
                 wayland::render(&mut xc, &mut g, root);
                 loop {
-                    // frameRate hard lock (§16.2): pace the non-blocking
-                    // pump to the configured frame interval; auto (0)
-                    // spins free at the display's production rate
+                    // frameRate hard lock (§16.2): a fixed sleep between
+                    // frames; auto (0): the display's frame beat, with
+                    // input waking the wait early
                     if frame_ms > 0 {
                         std::thread::sleep(std::time::Duration::from_millis(frame_ms as u64));
+                    } else {
+                        wayland::wait_frame(&mut xc, 50);
                     }
                     match wayland::events(&mut xc, &mut g) {
                         wayland::PumpResult::Close => break,
                         wayland::PumpResult::Events(clicked) => {
-                            unsafe { refresh_root(&mut root, refresh) };
-                            wayland::render(&mut xc, &mut g, root);
                             if let Some(el) = clicked {
                                 unsafe { fire_click(el, invoke) };
-                                unsafe { refresh_root(&mut root, refresh) };
-                                wayland::render(&mut xc, &mut g, root);
                             }
+                            // every beat: sync VM state into the tree, then
+                            // repaint; the pixel diff — not the event —
+                            // decides what reaches the screen
+                            unsafe { refresh_root(&mut root, refresh) };
+                            wayland::render(&mut xc, &mut g, root);
                         }
                     }
                 }
@@ -561,20 +564,22 @@ pub unsafe extern "C" fn zap_gui_run(root: *mut ZUiC, invoke: ZInvokeCb, refresh
             Ok(Some((mut xc, mut g))) => {
                 win32::render(&mut xc, &mut g, root);
                 loop {
-                    if frame_ms > 0 {
-                        std::thread::sleep(std::time::Duration::from_millis(frame_ms as u64));
-                    }
                     match win32::events(&mut xc, &mut g) {
                         win32::PumpResult::Close => break,
                         win32::PumpResult::Events(clicked) => {
-                            unsafe { refresh_root(&mut root, refresh) };
-                            win32::render(&mut xc, &mut g, root);
                             if let Some(el) = clicked {
                                 unsafe { fire_click(el, invoke) };
-                                unsafe { refresh_root(&mut root, refresh) };
-                                win32::render(&mut xc, &mut g, root);
                             }
+                            unsafe { refresh_root(&mut root, refresh) };
+                            win32::render(&mut xc, &mut g, root);
                         }
+                    }
+                    // no frame callback over GDI: pace with a plain wait —
+                    // input wakes MsgWait instantly, the timeout is the beat
+                    if frame_ms > 0 {
+                        std::thread::sleep(std::time::Duration::from_millis(frame_ms as u64));
+                    } else {
+                        unsafe { MsgWaitForMultipleObjectsEx(0, ptr::null(), 15, 0x04FF, 4) };
                     }
                 }
                 return 1;
