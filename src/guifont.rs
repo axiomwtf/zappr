@@ -685,8 +685,12 @@ pub fn raster_dots(
     /// mask pixels per dot cell — the site's 140px sample ≈ 12/cell,
     /// 8 keeps curves honest without burning wasm cycles
     const SS: usize = 8;
-    /// dot diameter as a fraction of the cell pitch (site: stroke .86)
-    const DOT_F: f32 = 0.43;
+    /// dot diameter as a fraction of the cell pitch. The site strokes
+    /// .86, but at UI sizes (≤56px) that leaves sub-pixel gaps and the
+    /// dots fuse into solid bars — letters with close parallel strokes
+    /// (m, w, ll, ft) fill in and read as blobs. 0.66 keeps every dot
+    /// a distinct circle at any size.
+    const DOT_F: f32 = 0.33;
 
     let scale = px as f32 / font.upem();
     let upem = font.upem();
