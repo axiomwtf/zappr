@@ -579,7 +579,7 @@ pub unsafe extern "C" fn zap_gui_run(root: *mut ZUiC, invoke: ZInvokeCb, refresh
                     if frame_ms > 0 {
                         std::thread::sleep(std::time::Duration::from_millis(frame_ms as u64));
                     } else {
-                        unsafe { MsgWaitForMultipleObjectsEx(0, ptr::null(), 15, 0x04FF, 4) };
+                        win32::wait_beat(15);
                     }
                 }
                 return 1;

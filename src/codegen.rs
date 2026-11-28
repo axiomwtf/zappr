@@ -12,7 +12,6 @@ use std::collections::hash_map::DefaultHasher;
 use std::collections::HashSet;
 use std::hash::{Hash, Hasher};
 use std::path::{Path, PathBuf};
-use std::process::Command;
 
 /// `zap build` entry point — content-hash artifact cache (§21).
 /// `release` selects dist/release vs dist/debug.
@@ -133,21 +132,6 @@ fn build_cache_key(p: &Project, target: &str, release: bool) -> u64 {
     h.finish()
 }
 
-/// rustup's cargo proxy does not set RUSTC; cargo would find the
-/// system rustc which may lack a cross target's std. Prefer the
-/// rustup-managed toolchain's cargo+rustc pair when present.
-fn rust_toolchain() -> (PathBuf, PathBuf) {
-    let home = std::env::var("HOME").unwrap_or_default();
-    let rustup = PathBuf::from(&home)
-        .join(".rustup/toolchains/stable-x86_64-unknown-linux-gnu/bin");
-    if rustup.join("cargo").exists() {
-        (rustup.join("cargo"), rustup.join("rustc"))
-    } else {
-        (PathBuf::from("cargo"), PathBuf::from("rustc"))
-    }
-}
-
-/// Fingerprint of the sources this binary was compiled from, baked in
 /// by build.rs so it stays valid when the zap binary is installed or
 /// copied away from the source tree. Host blobs under src/hosts/ are
 /// excluded from the hash (they are outputs, and hashing them would
@@ -213,34 +197,30 @@ fn host_bytes(target: &str) -> Result<Vec<u8>, String> {
             } else if let Some(b) = stamped_blob(HOST_WIN_BLOB) {
                 Ok(b)
             } else {
-                let p = host_exe_win()?;
-                std::fs::read(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))
+                Err("no windows host blob matching these sources: run \
+                     `zap __hostblob windows` (needs llvm-mingw, maintainer \
+                     only) and commit src/hosts/windows-gnu.exe"
+                    .into())
             }
         }
         _ => Err(format!("no host binary for target {target}")),
     }
 }
 
-/// Cross-compile a host for `target` and write a stamped blob into
-/// src/hosts/. Maintainer command: `zap __hostblob windows|web`.
-pub fn make_host_blob(target: &str) -> Result<PathBuf, String> {
-    let (bytes, name) = match target {
-        "linux" | "linux-x86_64" => {
-            let exe = std::env::current_exe()
-                .map_err(|e| format!("cannot locate zap binary: {e}"))?;
-            (std::fs::read(&exe).map_err(|e| format!("cannot read {}: {e}", exe.display()))?,
-             "linux-x86_64")
-        }
-        "windows" | "windows-x86_64" => {
-            let p = host_exe_win()?;
-            (std::fs::read(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))?,
-             "windows-gnu.exe")
-        }
-        "web" | "wasm" | "wasm32" => {
-            let p = wasm_host_exe()?;
-            (std::fs::read(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))?,
-             "wasm32-wasip1.wasm")
-        }
+/// Stamp a prebuilt host binary into src/hosts/ with the current source
+/// fingerprint. Zap never cross-compiles and never runs an external
+/// compiler: `zap build` only stamps the project archive onto the blob
+/// that ships inside the zap binary. Producing the host binaries
+/// themselves is repo maintenance, done with cargo by the script in
+/// `tools/make-host-blobs.sh` on a machine with the cross toolchains.
+/// Maintainer command: `zap __hostblob <linux|windows|web> <host-file>`.
+pub fn make_host_blob(target: &str, file: &str) -> Result<PathBuf, String> {
+    let bytes = std::fs::read(file)
+        .map_err(|e| format!("cannot read host binary {file}: {e}"))?;
+    let name = match target {
+        "linux" | "linux-x86_64" => "linux-x86_64",
+        "windows" | "windows-x86_64" => "windows-gnu.exe",
+        "web" | "wasm" | "wasm32" => "wasm32-wasip1.wasm",
         _ => return Err(format!("no host blob for target {target}")),
     };
     let mut out = bytes;
@@ -254,43 +234,19 @@ pub fn make_host_blob(target: &str) -> Result<PathBuf, String> {
     Ok(path)
 }
 
-/// Cross-compile the zap host for windows-gnu once per source hash.
-fn host_exe_win() -> Result<PathBuf, String> {
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let key = src_fingerprint();
-    let out = artifact_cache_dir().join(format!("zap-host-win-{key:016x}.exe"));
-    if out.exists() { return Ok(out); }
+/* ---------------- web target (wasm32-wasip1) ---------------- */
 
-    // windows-gnu linking needs a mingw-w64 gcc driver; rust does not
-    // ship self-contained mingw libs on non-windows hosts.
-    let mingw = mingw_gcc()?;
-    let (cargo, rustc) = rust_toolchain();
-    let tdir = artifact_cache_dir().join("zap-host-target");
-    let o = Command::new(&cargo)
-        .args(["build", "--release", "--bin", "zap", "--target",
-               "x86_64-pc-windows-gnu", "--target-dir"])
-        .arg(&tdir)
-        .current_dir(&manifest)
-        .env("RUSTC", &rustc)
-        .env("RUSTFLAGS", "-C panic=abort -C debuginfo=1")
-        .env("CARGO_TARGET_X86_64_PC_WINDOWS_GNU_LINKER", &mingw)
-        .env("PATH", format!("{}:{}", mingw.parent().unwrap().display(),
-            std::env::var("PATH").unwrap_or_default()))
-        .env("CARGO_TERM_COLOR", "never")
-        .output()
-        .map_err(|e| format!("cannot run cargo for windows host: {e}"))?;
-    if !o.status.success() {
-        return Err(format!(
-            "windows host build failed:\n{}",
-            String::from_utf8_lossy(&o.stderr)
-        ));
+fn u32leb(n: u32) -> Vec<u8> {
+    let mut n = n;
+    let mut out = Vec::new();
+    loop {
+        let mut b = (n & 0x7f) as u8;
+        n >>= 7;
+        if n != 0 { b |= 0x80; }
+        out.push(b);
+        if n == 0 { break; }
     }
-    let built = tdir
-        .join("x86_64-pc-windows-gnu")
-        .join("release")
-        .join("zap.exe");
-    std::fs::copy(&built, &out).map_err(|e| format!("cannot stage windows host: {e}"))?;
-    Ok(out)
+    out
 }
 
 fn build_inner(p: &Project, _vm: &mut Vm, target: &str, _release: bool, out: &Path) -> Result<(), String> {
@@ -338,248 +294,20 @@ fn build_inner(p: &Project, _vm: &mut Vm, target: &str, _release: bool, out: &Pa
     Ok(())
 }
 
-/// Locate or provision a mingw-w64 gcc driver for windows-gnu linking.
-/// Order: PATH → previously downloaded llvm-mingw toolchain in the
-/// artifact cache → download an llvm-mingw release (~80MB, one-time).
-fn mingw_gcc() -> Result<PathBuf, String> {
-    // already on PATH?
-    if Command::new("x86_64-w64-mingw32-gcc").arg("--version").output().is_ok() {
-        return Ok(PathBuf::from("x86_64-w64-mingw32-gcc"));
-    }
-    let dir = artifact_cache_dir().join("mingw");
-    if let Some(gcc) = find_mingw_gcc(&dir) {
-        return Ok(gcc);
-    }
-    provision_mingw(&dir)?;
-    find_mingw_gcc(&dir).ok_or_else(|| "mingw-w64 toolchain provisioning failed".into())
-}
-
-/// llvm-mingw layouts: <root>/bin/x86_64-w64-mingw32-gcc, possibly
-/// nested one level under a versioned top dir.
-fn find_mingw_gcc(dir: &Path) -> Option<PathBuf> {
-    for base in [dir.to_path_buf(), dir.join("llvm-mingw")] {
-        for cand in [
-            base.join("bin/x86_64-w64-mingw32-gcc"),
-            base.join("mingw64/bin/x86_64-w64-mingw32-gcc"),
-        ] {
-            if cand.exists() { return Some(cand); }
-        }
-        if let Ok(rd) = std::fs::read_dir(&base) {
-            for e in rd.flatten() {
-                let p = e.path();
-                for rel in ["bin/x86_64-w64-mingw32-gcc", "mingw64/bin/x86_64-w64-mingw32-gcc"] {
-                    let cand = p.join(rel);
-                    if cand.exists() { return Some(cand); }
-                }
-            }
-        }
-    }
-    None
-}
-
-/// Download the latest llvm-mingw (mstorsjo) ucrt tarball: a
-/// self-contained clang/lld + mingw-w64 sysroot that runs on linux,
-/// and extract it into `dir`. rustc's windows-gnu spec hardcodes
-/// -lgcc/-lgcc_eh which llvm-mingw does not ship (it uses compiler-rt
-/// + libunwind), so stub archives are synthesized in the sysroot:
-/// libgcc.a carries libunwind's objects (provides _Unwind_*),
-/// libgcc_eh.a stays empty.
-fn provision_mingw(dir: &Path) -> Result<(), String> {
-    eprintln!("zap: downloading llvm-mingw toolchain (one-time, ~80MB)…");
-    let api = Command::new("curl")
-        .args(["-fsSL", "https://api.github.com/repos/mstorsjo/llvm-mingw/releases/latest"])
-        .output()
-        .map_err(|e| format!("cannot query llvm-mingw releases: {e}"))?;
-    if !api.status.success() {
-        return Err("cannot query llvm-mingw releases (network?)".into());
-    }
-    let json = String::from_utf8_lossy(&api.stdout);
-    let mut url = None;
-    for (m, _) in json.match_indices("\"browser_download_url\"") {
-        let rest = &json[m + "\"browser_download_url\"".len()..];
-        if let Some(q1) = rest.find('"') {
-            let rest = &rest[q1 + 1..];
-            if let Some(q2) = rest.find('"') {
-                let u = &rest[..q2];
-                // linux-hosted x86_64 ucrt build
-                if u.starts_with("https://github.com/mstorsjo/llvm-mingw/releases/download/")
-                    && u.contains("ucrt")
-                    && u.contains("ubuntu-22.04-x86_64.tar.xz")
-                {
-                    url = Some(u.to_string());
-                    break;
-                }
-            }
-        }
-    }
-    let url = url.ok_or("no suitable llvm-mingw asset found")?;
-    eprintln!("zap: fetching {url}");
-    let tarball = artifact_cache_dir().join("llvm-mingw.tar.xz");
-    let st = Command::new("curl")
-        .args(["-fSL", "-o"])
-        .arg(&tarball)
-        .arg(&url)
-        .status()
-        .map_err(|e| format!("cannot download llvm-mingw: {e}"))?;
-    if !st.success() {
-        return Err("llvm-mingw download failed".into());
-    }
-    std::fs::create_dir_all(dir).map_err(|e| e.to_string())?;
-    let st = Command::new("tar")
-        .args(["-xJf"])
-        .arg(&tarball)
-        .arg("-C")
-        .arg(dir)
-        .status()
-        .map_err(|e| format!("cannot extract llvm-mingw: {e}"))?;
-    let _ = std::fs::remove_file(&tarball);
-    if !st.success() {
-        return Err("llvm-mingw extraction failed".into());
-    }
-    // flatten a single nested top-level dir if present
-    if find_mingw_gcc(dir).is_none() {
-        if let Ok(rd) = std::fs::read_dir(dir) {
-            for e in rd.flatten() {
-                let p = e.path();
-                if p.is_dir() && find_mingw_gcc(&p).is_some() {
-                    for sub in std::fs::read_dir(&p).into_iter().flatten().flatten() {
-                        let _ = std::fs::rename(sub.path(), dir.join(sub.file_name()));
-                    }
-                    break;
-                }
-            }
-        }
-    }
-    let Some(root) = find_mingw_gcc(dir).and_then(|g| g.parent().and_then(|p| p.parent()).map(|p| p.to_path_buf())) else {
-        return Err("llvm-mingw layout unexpected".into());
-    };
-    make_gcc_stubs(&root)?;
-    Ok(())
-}
-
-/// Synthesize libgcc.a / libgcc_eh.a in the mingw sysroot so rustc's
-/// hardcoded -lgcc/-lgcc_eh resolve. libgcc.a is seeded with
-/// libunwind's objects for the _Unwind_* personality symbols rust
-/// std references on windows-gnu.
-fn make_gcc_stubs(root: &Path) -> Result<(), String> {
-    let libdir = root.join("x86_64-w64-mingw32/lib");
-    let unwind = libdir.join("libunwind.a");
-    if !unwind.exists() {
-        return Err(format!("{} missing", unwind.display()));
-    }
-    if libdir.join("libgcc.a").exists() {
-        return Ok(());
-    }
-    let tmp = artifact_cache_dir().join("gccstub-tmp");
-    let _ = std::fs::remove_dir_all(&tmp);
-    std::fs::create_dir_all(&tmp).map_err(|e| e.to_string())?;
-    let st = Command::new("ar")
-        .args(["x"])
-        .arg(&unwind)
-        .current_dir(&tmp)
-        .status()
-        .map_err(|e| format!("cannot run ar: {e}"))?;
-    if !st.success() {
-        return Err("cannot extract libunwind.a".into());
-    }
-    let objs: Vec<PathBuf> = std::fs::read_dir(&tmp)
-        .into_iter()
-        .flatten()
-        .flatten()
-        .map(|e| e.path())
-        .filter(|p| p.extension().map(|e| e == "obj").unwrap_or(false))
-        .collect();
-    if objs.is_empty() {
-        return Err("libunwind.a has no objects".into());
-    }
-    let st = Command::new("ar")
-        .arg("rcs")
-        .arg(libdir.join("libgcc.a"))
-        .args(&objs)
-        .status()
-        .map_err(|e| format!("cannot run ar: {e}"))?;
-    if !st.success() {
-        return Err("cannot create libgcc.a".into());
-    }
-    let st = Command::new("ar")
-        .args(["rcs"])
-        .arg(libdir.join("libgcc_eh.a"))
-        .status()
-        .map_err(|e| format!("cannot run ar: {e}"))?;
-    if !st.success() {
-        return Err("cannot create libgcc_eh.a".into());
-    }
-    let _ = std::fs::remove_dir_all(&tmp);
-    Ok(())
-}
-
-/* ---------------- web target (wasm32-wasip1) ---------------- */
-
-fn u32leb(n: u32) -> Vec<u8> {
-    let mut n = n;
-    let mut out = Vec::new();
-    loop {
-        let mut b = (n & 0x7f) as u8;
-        n >>= 7;
-        if n != 0 { b |= 0x80; }
-        out.push(b);
-        if n == 0 { break; }
-    }
-    out
-}
-
-/// Cross-compile the zap host for wasm32-wasip1 once per source hash.
-/// Only reached when the stamped blob is missing or stale.
-fn wasm_host_exe() -> Result<PathBuf, String> {
-    let key = src_fingerprint();
-    let tdir = artifact_cache_dir().join("zap-wasm-target");
-    let out = tdir
-        .join("wasm32-wasip1")
-        .join("release")
-        .join(format!("zap-{key:016x}.wasm"));
-    if out.exists() { return Ok(out); }
-
-    let manifest = PathBuf::from(env!("CARGO_MANIFEST_DIR"));
-    let (cargo, rustc) = rust_toolchain();
-    let o = Command::new(&cargo)
-        .args(["build", "--release", "--bin", "zap", "--target",
-               "wasm32-wasip1", "--target-dir"])
-        .arg(&tdir)
-        .current_dir(&manifest)
-        .env("RUSTC", &rustc)
-        .env("RUSTFLAGS", "-C panic=abort")
-        .env("CARGO_TERM_COLOR", "never")
-        .output()
-        .map_err(|e| format!("cannot run cargo for wasm host: {e}"))?;
-    if !o.status.success() {
-        return Err(format!(
-            "wasm host build failed:\n{}",
-            String::from_utf8_lossy(&o.stderr)
-        ));
-    }
-    let built = tdir
-        .join("wasm32-wasip1")
-        .join("release")
-        .join("zap.wasm");
-    std::fs::copy(&built, &out).map_err(|e| format!("cannot stage wasm host: {e}"))?;
-    Ok(out)
-}
-
 /// Web target (§18.1): the zap host compiled to wasm32-wasip1, with the
 /// packed project archive embedded as a `zappr` custom section (legal
 /// anywhere in a wasm module, ignored by engines). Emits `<name>.wasm`
 /// plus `<name>.html`, a self-contained loader carrying a minimal WASI
 /// preview1 shim over an in-memory filesystem.
 fn build_web(p: &Project, out: &Path) -> Result<(), String> {
-    // prefer the stamped prebuilt host blob; cross-compile only when
-    // it is missing or stale relative to the current sources.
-    let wasm = match stamped_blob(HOST_WASM_BLOB) {
-        Some(b) => b,
-        None => {
-            let p = wasm_host_exe()?;
-            std::fs::read(&p).map_err(|e| format!("cannot read {}: {e}", p.display()))?
-        }
-    };
+    // the wasm host ships prebuilt inside the zap binary. `zap build`
+    // never runs a cross compiler — if the blob is stale, regenerate it
+    // with `zap __hostblob web` (maintainer) and commit it.
+    let wasm = stamped_blob(HOST_WASM_BLOB).ok_or_else(|| {
+        "no wasm host blob matching these sources: run `zap __hostblob web` \
+         (needs rustup's wasm32-wasip1 target, maintainer only) and commit \
+         src/hosts/wasm32-wasip1.wasm"
+    })?;
 
     // embed the project archive as a `zappr` custom section right after
     // the 8-byte wasm header; valid position for custom sections.

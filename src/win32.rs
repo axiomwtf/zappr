@@ -58,6 +58,7 @@ unsafe extern "system" {
     fn DeleteDC(hdc: Hdc) -> Bool;
     fn BitBlt(dst: Hdc, x: i32, y: i32, w: i32, h: i32,
         src: Hdc, sx: i32, sy: i32, rop: u32) -> Bool;
+
     fn CreateFontW(h: i32, w: i32, esc: i32, orient: i32, weight: i32,
         italic: u32, underline: u32, strike: u32, charset: i32,
         outprec: i32, clipprec: i32, quality: i32, pitch: i32,
@@ -68,6 +69,12 @@ unsafe extern "system" {
         s: *const u16, count: u32, dx: *const i32) -> Bool;
     fn GetTextExtentPoint32W(hdc: Hdc, s: *const u16, count: i32,
         size: *mut SizeW) -> Bool;
+}
+
+/// idle beat for the pump: waits up to `ms` for any input, returns early
+/// the moment a message arrives (QS_ALLINPUT = 0x04FF, MWMO_INPUTAVAILABLE = 4)
+pub fn wait_beat(ms: u32) {
+    unsafe { MsgWaitForMultipleObjectsEx(0, ptr::null(), ms, 0x04FF, 4) };
 }
 
 #[repr(C)]
@@ -185,7 +192,7 @@ pub struct WinConn {
 
 unsafe fn dib_create(c: &mut WinConn, w: i32, h: i32) -> bool {
     if !c.dib.is_null() {
-        let _ = DeleteObject(c.dib);
+        let _ = unsafe { DeleteObject(c.dib) };
         c.dib = ptr::null_mut();
     }
     let stride = (w * 4 + 3) & !3;
@@ -195,13 +202,13 @@ unsafe fn dib_create(c: &mut WinConn, w: i32, h: i32) -> bool {
         clr_used: 0, clr_important: 0,
     }, colors: [0; 3] };
     let mut bits: *mut c_void = ptr::null_mut();
-    let dib = CreateDIBSection(c.memdc, &bmi, DIB_RGB_COLORS,
-        &mut bits, ptr::null_mut(), 0);
+    let dib = unsafe { CreateDIBSection(c.memdc, &bmi, DIB_RGB_COLORS,
+        &mut bits, ptr::null_mut(), 0) };
     if dib.is_null() { return false; }
     c.dib = dib;
     c.bits = bits as *mut u8;
     c.stride = stride;
-    ptr::write_bytes(c.bits, 0, (stride * h) as usize);
+    unsafe { ptr::write_bytes(c.bits, 0, (stride * h) as usize) };
     true
 }
 
