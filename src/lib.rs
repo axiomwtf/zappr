@@ -480,28 +480,6 @@ fn paint_round_border(g: &mut Gui, r: Rect, c: u32, rad: i32, bw: i32) {
     }
 }
 
-/// dot lattice over a filled surface — the 1-bit tone replacement:
-/// where a flat design would use grey, this paints dots. `pitch` is
-/// the lattice spacing, dots are small filled circles.
-fn paint_dots(g: &mut Gui, r: Rect, c: u32, pitch: i32, dot_r: i32) {
-    if pitch <= 0 { return; }
-    let r2 = dot_r * dot_r;
-    let mut y = r.y + pitch / 2;
-    while y < r.y + r.h {
-        let mut x = r.x + pitch / 2;
-        while x < r.x + r.w {
-            for dy in -dot_r..=dot_r {
-                for dx in -dot_r..=dot_r {
-                    if dx * dx + dy * dy <= r2 {
-                        paint_px(g, x + dx, y + dy, c);
-                    }
-                }
-            }
-            x += pitch;
-        }
-        y += pitch;
-    }
-}
 fn draw_text(g: &mut Gui, x: i32, y: i32, s: &str, c: u32, scale: usize) {
     let mut cx = x;
     for ch in s.chars() {
@@ -532,11 +510,6 @@ fn paint(g: &mut Gui, u: &ZUiC, r: Rect, t: &dyn TextOut) {
     match kind.as_str() {
         "window" => {
             paint_round_rect(g, r, color_of(u, "background", 0xf2f2f2), rad);
-            if prop_i64(u, "dots", 0) != 0 {
-                paint_dots(g, r, color_of(u, "dotColor", 0xffffff),
-                           prop_i64(u, "dotPitch", 14) as i32,
-                           prop_i64(u, "dotSize", 2) as i32);
-            }
         }
         "text" | "label" | "heading" => {
             if let Some(txt) = prop_str(u, "text") {
@@ -592,11 +565,6 @@ fn paint(g: &mut Gui, u: &ZUiC, r: Rect, t: &dyn TextOut) {
             // containers/passthrough kinds: transparent unless themed
             let bg = color_of(u, "background", 0);
             if bg != 0 { paint_round_rect(g, r, bg, rad); }
-            if prop_i64(u, "dots", 0) != 0 {
-                paint_dots(g, r, color_of(u, "dotColor", 0xffffff),
-                           prop_i64(u, "dotPitch", 14) as i32,
-                           prop_i64(u, "dotSize", 2) as i32);
-            }
             if bw > 0 { paint_round_border(g, r, bc, rad, bw); }
         }
     }

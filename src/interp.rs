@@ -2874,17 +2874,6 @@ impl Vm {
                         _ => None,
                     })
                     .or_else(|| self.prog.ui.lock().unwrap().windows.first().cloned());
-                // §16.3 deep link: a leading argv entry starting with '/'
-                // is dispatched as the initial route before the first frame
-                if let Some(initial) = self
-                    .prog
-                    .cli_args
-                    .iter()
-                    .find(|a| a.starts_with('/') && !a.starts_with("//"))
-                {
-                    let initial = initial.clone();
-                    self.nav_dispatch(&initial)?;
-                }
                 #[cfg(any(unix, windows))]
                 if let Some(w) = win {
                     let eff = self
@@ -3128,11 +3117,14 @@ impl Vm {
         }
     }
 
-    fn builtin_read_into(&mut self, args: Vec<Value>) -> Result<Value, RuntimeError> {
-        // readInto(x) — x is an lvalue; we can't assign through a Value.
-        // v1: returns the read value; assignment form handled by parser later.
-        let _ = args;
-        self.builtin_read(vec![])
+    fn builtin_read_into(&mut self, _args: Vec<Value>) -> Result<Value, RuntimeError> {
+        // `readInto(x)` is intercepted in eval_call while the arg is still
+        // an lvalue Expr — reaching here means the arg wasn't a plain
+        // variable name, and a Value can't be written back.
+        Err(RuntimeError {
+            msg: "readInto expects a plain variable name — `readInto(x)` (§9.4)".into(),
+            line: self.cur_line,
+        })
     }
 
     fn builtin_read_dialogue(&mut self, args: Vec<Value>) -> Result<Value, RuntimeError> {
