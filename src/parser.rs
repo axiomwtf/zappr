@@ -231,6 +231,9 @@ pub struct Parser {
     pos: usize,
     /// inside an `if` condition: `as name` is a binding, not a cast
     in_if_cond: bool,
+    /// a `{` after a call here belongs to an enclosing construct (if/for/
+    /// match header, call args) — never a trailing callback block
+    no_cb_block: bool,
 }
 
 impl Parser {
@@ -239,6 +242,7 @@ impl Parser {
             toks,
             pos: 0,
             in_if_cond: false,
+            no_cb_block: false,
         }
     }
 
@@ -647,7 +651,7 @@ impl Parser {
     fn parse_if(&mut self) -> Result<Stmt, ParseError> {
         let iftok = self.bump(); // if
         self.in_if_cond = true;
-        let cond = self.parse_expr();
+        let cond = self.parse_expr_no_cb();
         self.in_if_cond = false;
         let cond = cond?;
         // `if expr as name {` — fnType narrowing bind
@@ -732,7 +736,7 @@ impl Parser {
                     return self.parse_for_in(fortok.line);
                 }
                 // while form
-                let cond = self.parse_expr()?;
+                let cond = self.parse_expr_no_cb()?;
                 let body = self.parse_block()?;
                 Ok(Stmt::ForCond {
                     cond,
@@ -805,7 +809,7 @@ impl Parser {
             }
             init.push(self.parse_stmt()?);
         }
-        let cond = self.parse_expr()?;
+        let cond = self.parse_expr_no_cb()?;
         self.expect(&Tok::Semi, "`;` in for header")?;
         let mut post = Vec::new();
         while !self.eat(&Tok::RParen) {
@@ -861,11 +865,11 @@ impl Parser {
         let iter = if self.eat(&Tok::Dollar) {
             // $(expr) count-loop
             self.expect(&Tok::LParen, "`(` after `$`")?;
-            let e = self.parse_expr()?;
+            let e = self.parse_expr_no_cb()?;
             self.expect(&Tok::RParen, "`)`")?;
             Expr::CountOf(Box::new(e))
         } else {
-            self.parse_expr()?
+            self.parse_expr_no_cb()?
         };
         let body = self.parse_block()?;
         Ok(Stmt::ForIn {
@@ -878,7 +882,7 @@ impl Parser {
 
     fn parse_match(&mut self) -> Result<Stmt, ParseError> {
         let mtok = self.bump(); // match
-        let expr = self.parse_expr()?;
+        let expr = self.parse_expr_no_cb()?;
         self.expect(&Tok::LBrace, "`{` after match expression")?;
         let mut arms = Vec::new();
         while !self.eat(&Tok::RBrace) {
@@ -925,6 +929,17 @@ impl Parser {
 
     pub fn parse_expr(&mut self) -> Result<Expr, ParseError> {
         self.parse_binary(0)
+    }
+
+    /// Parse an expression where a trailing `{` after a call is never taken
+    /// as a callback block — used for if/for/match headers and call args,
+    /// where the brace belongs to the enclosing construct.
+    fn parse_expr_no_cb(&mut self) -> Result<Expr, ParseError> {
+        let saved = self.no_cb_block;
+        self.no_cb_block = true;
+        let r = self.parse_expr();
+        self.no_cb_block = saved;
+        r
     }
 
     fn parse_binary(&mut self, min_prec: u8) -> Result<Expr, ParseError> {
@@ -1048,7 +1063,10 @@ impl Parser {
                         args,
                     };
                     // trailing callback block: onClick(btn) { ... }
-                    if matches!(self.peek(), Tok::LBrace) && !self.at_line_start() {
+                    if matches!(self.peek(), Tok::LBrace)
+                        && !self.at_line_start()
+                        && !self.no_cb_block
+                    {
                         let body = self.parse_block()?;
                         e = Expr::Callback {
                             call: Box::new(e),
@@ -1143,6 +1161,8 @@ impl Parser {
         self.expect(&Tok::LParen, "`(`")?;
         let saved = self.in_if_cond;
         self.in_if_cond = false;
+        let saved_cb = self.no_cb_block;
+        self.no_cb_block = true;
         let args = (|| {
             let mut args = Vec::new();
             while !self.eat(&Tok::RParen) {
@@ -1190,6 +1210,7 @@ impl Parser {
             Ok::<_, ParseError>(args)
         })();
         self.in_if_cond = saved;
+        self.no_cb_block = saved_cb;
         args
     }
 
