@@ -169,12 +169,6 @@ fn detect_license(root: &Path) -> Result<String, String> {
     }
 }
 
-/// The copyright header text for a project (§18.4) — also used by
-/// pack.rs to embed the license header section in native artifacts.
-pub fn header_text(root: &Path) -> Result<String, String> {
-    header_for(root)
-}
-
 fn header_for(root: &Path) -> Result<String, String> {
     // the parsed Zappr.yaml is the source of truth — license: overrides
     // fuzzy-matching, licenseHolder: names the holder (§18.4)

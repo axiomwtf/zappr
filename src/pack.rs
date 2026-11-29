@@ -1,11 +1,15 @@
-//! Project packing: `zap build` embeds the whole project source tree
-//! into the host binary so the artifact is one self-contained file.
+//! Project archive reader: locates, extracts and runs a ZAPP footer
+//! archive embedded at the tail of an executable.
 //!
 //! Layout appended to the host executable:
 //!   [archive: u32 count, per-file (u32 path_len, path, u64 len, bytes)]
 //!   [u64 archive_len][u32 magic "ZAPP"]
 //! An optional ZAPR signature trailer (§18.2) may follow the footer;
 //! both are ignored by ELF/PE loaders.
+//!
+//! `zap build` no longer produces these archives — the LLVM backend
+//! emits native machine code (§18.1) — but `zap` still runs artifacts
+//! from the stamped era, and `zap verify` reads their trailers.
 
 use std::path::{Path, PathBuf};
 
@@ -17,120 +21,6 @@ const LIC_FOOTER_LEN: usize = 8 + 4;
 /// ZAPR signature trailer length (linker.rs TRAILER_LEN)
 const SIG_TRAILER_LEN: usize = 100;
 
-/// Collect every file the artifact needs: Zappr.yaml, all of zap/,
-/// and any cli:/signKey-adjacent files referenced from the config.
-/// The private signing key is never embedded.
-pub fn collect_files(p: &crate::project::Project) -> Result<Vec<(String, PathBuf)>, String> {
-    let mut out: Vec<(String, PathBuf)> = Vec::new();
-    let yaml = p.root.join("Zappr.yaml");
-    out.push(("Zappr.yaml".into(), yaml));
-
-    // §18.4: the license travels with the artifact — LICENSE rides inside
-    // the embedded archive, so every artifact carries its license text.
-    let lic = p.root.join("LICENSE");
-    if lic.is_file() {
-        out.push(("LICENSE".into(), lic));
-    }
-
-    let zap_dir = p.root.join("zap");
-    collect_dir(&zap_dir, &p.root, &mut out)?;
-
-    // cli: entries are root-relative paths that may live outside zap/
-    for rel in &p.config.cli {
-        let path = p.root.join(rel);
-        if path.is_file() {
-            out.push((rel.replace('\\', "/"), path));
-        }
-    }
-    out.sort_by(|a, b| a.0.cmp(&b.0));
-    out.dedup_by(|a, b| a.0 == b.0);
-    Ok(out)
-}
-
-fn collect_dir(dir: &Path, base: &Path, out: &mut Vec<(String, PathBuf)>) -> Result<(), String> {
-    let mut entries: Vec<_> = std::fs::read_dir(dir)
-        .map_err(|e| format!("cannot read {}: {e}", dir.display()))?
-        .filter_map(|e| e.ok())
-        .map(|e| e.path())
-        .collect();
-    entries.sort();
-    for p in entries {
-        if p.is_dir() {
-            collect_dir(&p, base, out)?;
-        } else if p.is_file() {
-            let rel = p.strip_prefix(base).unwrap_or(&p);
-            out.push((rel.to_string_lossy().replace('\\', "/"), p));
-        }
-    }
-    Ok(())
-}
-
-/// Serialize the project into the archive blob (without host/footer).
-/// `keep` is the reachable-module set (§12.2, §21): `.znz` files whose
-/// module is not in it are left out — binary size = sum of what you
-/// called. Non-source files (config, license, assets, cli) always ride.
-pub fn pack(p: &crate::project::Project, keep: Option<&std::collections::HashSet<String>>) -> Result<Vec<u8>, String> {
-    let mut files = collect_files(p)?;
-    if let Some(keep) = keep {
-        // rel path → module name, from the loaded project's module list
-        let path_to_mod: std::collections::HashMap<String, &str> = p
-            .modules
-            .iter()
-            .map(|(m, path, _)| {
-                (
-                    path.strip_prefix(&p.root)
-                        .unwrap_or(path)
-                        .to_string_lossy()
-                        .replace('\\', "/"),
-                    m.as_str(),
-                )
-            })
-            .collect();
-        files.retain(|(rel, _)| match path_to_mod.get(rel) {
-            Some(m) => keep.contains(&m.to_string()),
-            None => true,
-        });
-    }
-    let mut buf = Vec::new();
-    buf.extend_from_slice(&(files.len() as u32).to_le_bytes());
-    for (rel, path) in &files {
-        let data = std::fs::read(path)
-            .map_err(|e| format!("cannot read {}: {e}", path.display()))?;
-        let pb = rel.as_bytes();
-        buf.extend_from_slice(&(pb.len() as u32).to_le_bytes());
-        buf.extend_from_slice(pb);
-        buf.extend_from_slice(&(data.len() as u64).to_le_bytes());
-        buf.extend_from_slice(&data);
-    }
-    Ok(buf)
-}
-
-/// Full appended section: archive + length footer + license section.
-/// §18.4: the copyright header/license travels with the artifact as its
-/// own trailing comment section inside native binaries. Layout:
-/// `[archive][u64 archive_len][ZAPP][u64 lic_len][lic][ZLIC]`.
-pub fn pack_section(
-    p: &crate::project::Project,
-    keep: Option<&std::collections::HashSet<String>>,
-) -> Result<Vec<u8>, String> {
-    let archive = pack(p, keep)?;
-    let mut out = Vec::with_capacity(archive.len() + FOOTER_LEN + 128);
-    out.extend_from_slice(&archive);
-    out.extend_from_slice(&(archive.len() as u64).to_le_bytes());
-    out.extend_from_slice(MAGIC);
-    // §18.4 license section — best effort: a project without a
-    // recognizable LICENSE still builds (the archive carries LICENSE
-    // itself; this section carries the stamped header)
-    if let Ok(lic) = crate::fmt::header_text(&p.root) {
-        out.extend_from_slice(&(lic.len() as u64).to_le_bytes());
-        out.extend_from_slice(lic.as_bytes());
-        out.extend_from_slice(LIC_MAGIC);
-    }
-    Ok(out)
-}
-
-/// Locate an embedded project archive at the tail of `data`.
-/// Returns the archive bytes (count+files, no footer) if present.
 pub fn find_embedded(data: &[u8]) -> Option<Vec<u8>> {
     // footer may sit at EOF (unsigned) or before a 100-byte ZAPR trailer;
     // a ZLIC license section (§18.4) may sit after the ZAPP footer in
