@@ -22,7 +22,9 @@ const BORROW_FNS: &[&str] = &[
 
 /// `ns.fn` pairs whose arguments are only read.
 const BORROW_NS: &[&str] = &[
-    "env.get", "env.set", "nav.go", "shell.run", "file.read",
+    "env.get", "env.set", "nav.go", "shell.run", "file.read", "file.write", "file.append",
+    "file.list", "file.exists", "file.stat", "file.mkdir", "file.remove", "file.removeAll",
+    "file.rename", "file.copy",
 ];
 
 const BORROW_NS_PREFIX: &[&str] = &["print.", "env.", "clock.", "math.", "json.", "args."];
