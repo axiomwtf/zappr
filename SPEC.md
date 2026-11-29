@@ -164,6 +164,8 @@ The concrete encodings are also explicit types for when you need to pin one:
 
 `str8(x)`, `str16(x)`, `str32(x)` convert any value through its text form into the named encoding; `str(x)` converts back through the auto-pick. Lone surrogates in UTF-16 and invalid scalars in UTF-32 read as U+FFFD — never a crash.
 
+String literals support `\n`, `\t`, `\r`, `\\`, `\"`, `\{` (literal brace; a bare `{` opens interpolation) and `\e`/`\E` (ESC, for ANSI styling). A `str16` whose code units are all ≤ 0xFF doubles as a byte-string: `file.list` produces this form for directory names that are not valid UTF-8, and every `file.*` path argument decodes it back to raw bytes, so non-UTF-8 filenames round-trip losslessly (§9.4).
+
 ### 7.3 Tuples
 
 Tuples are unlimited in arity. They are the language's composition primitive: parameter lists, returns, type-argument lists and optionals are all tuples.
@@ -312,9 +314,9 @@ Flat, verb-first:
 | `file.read(path)` | read a file, returns its contents as `str` (lossy UTF-8) or `Err` on failure. `Err` values expose `.msg` and `.origin` |
 | `file.write(path, contents)` | write `contents` to `path`, creating or truncating it; `Nothing` on success, `Err` on failure |
 | `file.append(path, contents)` | append `contents` to `path`, creating it if missing; `Nothing` on success, `Err` on failure |
-| `file.list(path)` | list a directory's entry names as `List(str)`, sorted; `Err` on failure |
+| `file.list(path)` | list a directory's entry names as `List(str)`, sorted; names that are not valid UTF-8 come back as `str16` byte-strings (§7.2) so they round-trip through `file.*` path arguments; `Err` on failure |
 | `file.exists(path)` | `true` if `path` exists, `false` otherwise |
-| `file.stat(path)` | file metadata as a map: `size` (`int`), `isDir`, `isFile` (`bool`), `mtime` (`int`, seconds since epoch); `Err` on failure |
+| `file.stat(path)` or `file.stat(dir, name)` | file metadata as a map: `size` (`int`), `isDir`, `isFile`, `isLink` (`bool`), `mode` (`int`, permission bits), `mtime` (`int`, seconds since epoch), `mtimeIso` (`str`, ISO-8601 UTC), `target` (link target or `Nothing`); `Err` on failure. The two-argument form joins `dir` and `name` as raw path bytes, so a `str16` byte-string name from `file.list` reaches the filesystem unmodified |
 | `file.mkdir(path)` | create `path` and any missing parents; `Nothing` on success, `Err` on failure |
 | `file.remove(path)` | delete a file, or an empty directory; `Nothing` on success, `Err` on failure |
 | `file.removeAll(path)` | delete a file, or a directory and everything under it; `Nothing` on success, `Err` on failure |

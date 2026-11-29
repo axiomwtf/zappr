@@ -3104,7 +3104,7 @@ impl Vm {
                 }
             }
             "file.list" => {
-                let path = args.first().map(path_arg).unwrap_or_default();
+                let path = joined_path(&args);
                 match std::fs::read_dir(&path) {
                     Ok(rd) => {
                         let mut names: Vec<Value> = rd
@@ -3121,23 +3121,14 @@ impl Vm {
                 }
             }
             "file.exists" => {
-                let path = args.first().map(path_arg).unwrap_or_default();
+                let path = joined_path(&args);
                 Ok(Some(Value::Bool(path.exists())))
             }
             "file.stat" => {
-                // `file.stat(dir, name)` joins the two arguments as raw path
-                // bytes so a str16 byte-string name from `file.list` reaches
-                // the filesystem unmodified.
-                let path = if args.len() >= 2 {
-                    let mut b = path_arg_bytes(&args[0]);
-                    if !b.ends_with(b"/") {
-                        b.push(b'/');
-                    }
-                    b.extend(path_arg_bytes(&args[1]));
-                    os_path(&b)
-                } else {
-                    args.first().map(path_arg).unwrap_or_default()
-                };
+                // `file.stat(dir, name, ...)` joins the arguments as raw
+                // path bytes so a str16 byte-string name from `file.list`
+                // reaches the filesystem unmodified.
+                let path = joined_path(&args);
                 // symlink_metadata sees the link itself; metadata follows
                 // it. A broken link stats as the link (isDir/isFile false).
                 let sm = match std::fs::symlink_metadata(&path) {
@@ -3190,7 +3181,7 @@ impl Vm {
                 Ok(Some(Value::Map(Arc::new(Mutex::new(fields)))))
             }
             "file.mkdir" => {
-                let path = args.first().map(path_arg).unwrap_or_default();
+                let path = joined_path(&args);
                 match std::fs::create_dir_all(&path) {
                     Ok(_) => Ok(Some(Value::Nothing)),
                     Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
@@ -3200,7 +3191,7 @@ impl Vm {
                 }
             }
             "file.remove" => {
-                let path = args.first().map(path_arg).unwrap_or_default();
+                let path = joined_path(&args);
                 let r = if path.is_dir() {
                     std::fs::remove_dir(&path)
                 } else {
@@ -3215,7 +3206,7 @@ impl Vm {
                 }
             }
             "file.removeAll" => {
-                let path = args.first().map(path_arg).unwrap_or_default();
+                let path = joined_path(&args);
                 let r = if path.is_dir() {
                     std::fs::remove_dir_all(&path)
                 } else {
@@ -3765,6 +3756,27 @@ fn os_path(b: &[u8]) -> std::path::PathBuf {
 
 fn path_arg(v: &Value) -> std::path::PathBuf {
     os_path(&path_arg_bytes(v))
+}
+
+/// Join 2+ path arguments with `/` as raw bytes, skipping empty
+/// components. `file.stat(dir, name)` and `file.list(dir, name, ...)` use
+/// this so `str16` byte-string names reach the filesystem unmodified.
+fn joined_path(args: &[Value]) -> std::path::PathBuf {
+    if args.len() < 2 {
+        return args.first().map(path_arg).unwrap_or_default();
+    }
+    let mut b = path_arg_bytes(&args[0]);
+    for a in &args[1..] {
+        let n = path_arg_bytes(a);
+        if n.is_empty() {
+            continue;
+        }
+        if !b.ends_with(b"/") {
+            b.push(b'/');
+        }
+        b.extend(n);
+    }
+    os_path(&b)
 }
 
 /// A directory entry name as a Value: valid UTF-8 becomes `str`, anything
