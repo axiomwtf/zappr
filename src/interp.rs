@@ -3065,7 +3065,7 @@ impl Vm {
                 Ok(Some(Value::Nothing))
             }
             "file.read" => {
-                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                let path = args.first().map(path_arg).unwrap_or_default();
                 match std::fs::read(&path) {
                     Ok(bytes) => Ok(Some(Value::str(
                         String::from_utf8_lossy(&bytes).to_string(),
@@ -3077,7 +3077,7 @@ impl Vm {
                 }
             }
             "file.write" => {
-                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                let path = args.first().map(path_arg).unwrap_or_default();
                 let contents = args.get(1).map(|v| v.display()).unwrap_or_default();
                 match std::fs::write(&path, contents.as_bytes()) {
                     Ok(_) => Ok(Some(Value::Nothing)),
@@ -3088,7 +3088,7 @@ impl Vm {
                 }
             }
             "file.append" => {
-                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                let path = args.first().map(path_arg).unwrap_or_default();
                 let contents = args.get(1).map(|v| v.display()).unwrap_or_default();
                 let r = std::fs::OpenOptions::new()
                     .create(true)
@@ -3104,12 +3104,12 @@ impl Vm {
                 }
             }
             "file.list" => {
-                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                let path = args.first().map(path_arg).unwrap_or_default();
                 match std::fs::read_dir(&path) {
                     Ok(rd) => {
                         let mut names: Vec<Value> = rd
                             .flatten()
-                            .map(|e| Value::str(e.file_name().to_string_lossy().to_string()))
+                            .map(|e| os_name_value(&e.file_name()))
                             .collect();
                         names.sort_by(|a, b| a.display().cmp(&b.display()));
                         Ok(Some(Value::List(Arc::new(Mutex::new(names)))))
@@ -3121,34 +3121,76 @@ impl Vm {
                 }
             }
             "file.exists" => {
-                let path = args.first().map(|v| v.display()).unwrap_or_default();
-                Ok(Some(Value::Bool(std::path::Path::new(&path).exists())))
+                let path = args.first().map(path_arg).unwrap_or_default();
+                Ok(Some(Value::Bool(path.exists())))
             }
             "file.stat" => {
-                let path = args.first().map(|v| v.display()).unwrap_or_default();
-                match std::fs::metadata(&path) {
-                    Ok(m) => {
-                        let mtime = m
-                            .modified()
-                            .ok()
-                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
-                            .map(|d| d.as_secs() as i128)
-                            .unwrap_or(0);
-                        let mut fields = Vec::new();
-                        fields.push((Value::str("size"), Value::Int(m.len() as i128)));
-                        fields.push((Value::str("isDir"), Value::Bool(m.is_dir())));
-                        fields.push((Value::str("isFile"), Value::Bool(m.is_file())));
-                        fields.push((Value::str("mtime"), Value::Int(mtime)));
-                        Ok(Some(Value::Map(Arc::new(Mutex::new(fields)))))
+                // `file.stat(dir, name)` joins the two arguments as raw path
+                // bytes so a str16 byte-string name from `file.list` reaches
+                // the filesystem unmodified.
+                let path = if args.len() >= 2 {
+                    let mut b = path_arg_bytes(&args[0]);
+                    if !b.ends_with(b"/") {
+                        b.push(b'/');
                     }
-                    Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
-                        msg: e.to_string(),
-                        origin: "file.stat".into(),
-                    })))),
-                }
+                    b.extend(path_arg_bytes(&args[1]));
+                    os_path(&b)
+                } else {
+                    args.first().map(path_arg).unwrap_or_default()
+                };
+                // symlink_metadata sees the link itself; metadata follows
+                // it. A broken link stats as the link (isDir/isFile false).
+                let sm = match std::fs::symlink_metadata(&path) {
+                    Ok(m) => m,
+                    Err(e) => {
+                        return Ok(Some(Value::Err(Arc::new(ErrVal {
+                            msg: e.to_string(),
+                            origin: "file.stat".into(),
+                        }))))
+                    }
+                };
+                let sm_is_link = sm.file_type().is_symlink();
+                let m = std::fs::metadata(&path)
+                    .or_else(|_| std::fs::symlink_metadata(&path))
+                    .unwrap_or(sm);
+                let is_link = m.file_type().is_symlink() || sm_is_link;
+                let mtime = m
+                    .modified()
+                    .ok()
+                    .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                    .map(|d| d.as_secs() as i128)
+                    .unwrap_or(0);
+                #[cfg(unix)]
+                let mode = {
+                    use std::os::unix::fs::PermissionsExt;
+                    m.permissions().mode() & 0o7777
+                };
+                #[cfg(not(unix))]
+                let mode = if m.permissions().readonly() { 0o444 } else { 0o666 };
+                let target = if is_link {
+                    std::fs::read_link(&path)
+                        .ok()
+                        .map(|p| os_name_value(p.as_os_str()))
+                        .unwrap_or(Value::Nothing)
+                } else {
+                    Value::Nothing
+                };
+                let mut fields = Vec::new();
+                fields.push((Value::str("size"), Value::Int(m.len() as i128)));
+                fields.push((Value::str("isDir"), Value::Bool(m.is_dir())));
+                fields.push((Value::str("isFile"), Value::Bool(m.is_file())));
+                fields.push((Value::str("isLink"), Value::Bool(is_link)));
+                fields.push((Value::str("mode"), Value::Int(mode as i128)));
+                fields.push((Value::str("mtime"), Value::Int(mtime)));
+                fields.push((
+                    Value::str("mtimeIso"),
+                    Value::str(iso_from_secs(mtime as i64)),
+                ));
+                fields.push((Value::str("target"), target));
+                Ok(Some(Value::Map(Arc::new(Mutex::new(fields)))))
             }
             "file.mkdir" => {
-                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                let path = args.first().map(path_arg).unwrap_or_default();
                 match std::fs::create_dir_all(&path) {
                     Ok(_) => Ok(Some(Value::Nothing)),
                     Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
@@ -3158,8 +3200,8 @@ impl Vm {
                 }
             }
             "file.remove" => {
-                let path = args.first().map(|v| v.display()).unwrap_or_default();
-                let r = if std::path::Path::new(&path).is_dir() {
+                let path = args.first().map(path_arg).unwrap_or_default();
+                let r = if path.is_dir() {
                     std::fs::remove_dir(&path)
                 } else {
                     std::fs::remove_file(&path)
@@ -3173,8 +3215,8 @@ impl Vm {
                 }
             }
             "file.removeAll" => {
-                let path = args.first().map(|v| v.display()).unwrap_or_default();
-                let r = if std::path::Path::new(&path).is_dir() {
+                let path = args.first().map(path_arg).unwrap_or_default();
+                let r = if path.is_dir() {
                     std::fs::remove_dir_all(&path)
                 } else {
                     std::fs::remove_file(&path)
@@ -3188,8 +3230,8 @@ impl Vm {
                 }
             }
             "file.rename" => {
-                let from = args.first().map(|v| v.display()).unwrap_or_default();
-                let to = args.get(1).map(|v| v.display()).unwrap_or_default();
+                let from = args.first().map(path_arg).unwrap_or_default();
+                let to = args.get(1).map(path_arg).unwrap_or_default();
                 match std::fs::rename(&from, &to) {
                     Ok(_) => Ok(Some(Value::Nothing)),
                     Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
@@ -3199,8 +3241,8 @@ impl Vm {
                 }
             }
             "file.copy" => {
-                let from = args.first().map(|v| v.display()).unwrap_or_default();
-                let to = args.get(1).map(|v| v.display()).unwrap_or_default();
+                let from = args.first().map(path_arg).unwrap_or_default();
+                let to = args.get(1).map(path_arg).unwrap_or_default();
                 match std::fs::copy(&from, &to) {
                     Ok(n) => Ok(Some(Value::Int(n as i128))),
                     Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
@@ -3666,13 +3708,18 @@ struct ShellOut {
 }
 
 fn now_iso() -> String {
-    // civil-from-days (Howard Hinnant's algorithm)
     let secs = std::time::SystemTime::now()
         .duration_since(std::time::UNIX_EPOCH)
         .map(|d| d.as_secs())
         .unwrap_or(0);
-    let days = (secs / 86400) as i64;
-    let rem = secs % 86400;
+    iso_from_secs(secs as i64)
+}
+
+/// ISO-8601 UTC timestamp for an epoch-seconds value (civil-from-days,
+/// Howard Hinnant's algorithm).
+fn iso_from_secs(secs: i64) -> String {
+    let days = secs.div_euclid(86400);
+    let rem = secs.rem_euclid(86400);
     let (h, m, s) = (rem / 3600, (rem % 3600) / 60, rem % 60);
     let z = days + 719468;
     let era = if z >= 0 { z } else { z - 146096 } / 146097;
@@ -3685,6 +3732,60 @@ fn now_iso() -> String {
     let mo = if mp < 10 { mp + 3 } else { mp - 9 };
     let y = if mo <= 2 { y + 1 } else { y };
     format!("{y:04}-{mo:02}-{d:02}T{h:02}:{m:02}:{s:02}Z")
+}
+
+/// Raw path bytes for a `file.*` argument. A `str16` whose units are all
+/// <= 0xFF is a byte-string: `file.list` produces this form for names that
+/// are not valid UTF-8, so non-UTF-8 filenames round-trip losslessly.
+/// Everything else encodes as UTF-8.
+fn path_arg_bytes(v: &Value) -> Vec<u8> {
+    if let Value::Str16(u) = v {
+        let g = u.lock().unwrap();
+        if g.iter().all(|&u| u <= 0xFF) {
+            return g.iter().map(|&u| u as u8).collect();
+        }
+        return Value::decode_utf16(&g).into_bytes();
+    }
+    if let Value::Str32(u) = v {
+        return Value::decode_utf32(&u.lock().unwrap()).into_bytes();
+    }
+    v.display().into_bytes()
+}
+
+#[cfg(unix)]
+fn os_path(b: &[u8]) -> std::path::PathBuf {
+    use std::os::unix::ffi::OsStringExt;
+    std::path::PathBuf::from(std::ffi::OsString::from_vec(b.to_vec()))
+}
+
+#[cfg(not(unix))]
+fn os_path(b: &[u8]) -> std::path::PathBuf {
+    std::path::PathBuf::from(String::from_utf8_lossy(b).into_owned())
+}
+
+fn path_arg(v: &Value) -> std::path::PathBuf {
+    os_path(&path_arg_bytes(v))
+}
+
+/// A directory entry name as a Value: valid UTF-8 becomes `str`, anything
+/// else becomes a `str16` byte-string (one byte per code unit) so the name
+/// survives a round-trip through `file.*` path arguments.
+fn os_name_value(s: &std::ffi::OsStr) -> Value {
+    #[cfg(unix)]
+    {
+        use std::os::unix::ffi::OsStrExt;
+        let bytes = s.as_bytes();
+        if let Ok(t) = std::str::from_utf8(bytes) {
+            return Value::str(t.to_string());
+        }
+        return Value::Str16(Arc::new(Mutex::new(
+            bytes.iter().map(|&b| b as u16).collect(),
+        )));
+    }
+    #[cfg(not(unix))]
+    {
+        Value::str(s.to_string_lossy().to_string())
+    }
 }
 
 // ---------- minimal JSON (for json.parse/stringify) ----------

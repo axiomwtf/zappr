@@ -40,7 +40,7 @@ The compiler is written in Rust (edition 2024), permanently. Zappr is not self-h
 Zappr follows the axiom philosophies:
 
 1. **No sidecars.** Companion files and helper processes count as bugs. One artifact per platform, nothing transient is ever written into a user project, no runtime files, no `.so` shims. If `zap` cannot produce one clean artifact, it fails with an error. It does not produce partial output.
-2. **Native, not a wrapper.** Zappr drives its own codegen, its own linker configuration, its own everything. Zappr's build pipeline never delegates compilation, linking or verification to external tools — no gcc, no rustc, no chained or wrapped tooling, no verify-via. **One tool: zap.** This law governs zap's pipeline, not programs: a program built *by* zap may call whatever std functions it wants (§20) — that is program behavior, not tool chaining.
+2. **Native, not a wrapper.** Zappr drives its own codegen, its own linker configuration, its own everything. Zappr's build pipeline never delegates compilation, linking or verification to external tools — no gcc, no rustc, no chained or wrapped tooling, no verify-via. **One tool: zap.** LLVM is the one substrate, not a delegation: llvm-sys links libLLVM into the zap binary and codegen runs in-process (§18.1); the final link step invokes the system linker driver (clang) on the object zap's own backend produced. This law governs zap's pipeline, not programs: a program built *by* zap may call whatever std functions it wants (§20) — that is program behavior, not tool chaining.
 3. **Minimal configuration.** One `Zappr.yaml`, easy to read, edit and parse. Unknown keys are errors; defaults exist but are never silent (see §19).
 4. **Signed by default.** Every build artifact is Ed25519-signed; `zap verify` checks it.
 5. **One artifact per platform.** Linux gets one executable. Windows gets one executable. How static those executables are is principle 6's business, not this one's.
@@ -59,7 +59,7 @@ zap (one Rust binary)
 ├── parser         → AST
 ├── checker        → types, exclusivity, bounds, naming law, tidiness law, no-shadowing
 ├── call-collector → transitive closure of calls (the whole inclusion story, §12)
-├── codegen        → artifact assembly: reachability packing + host stamping + signing (§18.1, §12)
+├── codegen        → artifact assembly: reachability check + LLVM codegen + signing (§18.1, §12)
 ├── linker config  → static binaries, Ed25519 signing
 └── ui runtime     → native renderer
 ```
@@ -68,7 +68,7 @@ zap (one Rust binary)
 - **Incremental and content-hashed.** A touched file recompiles alone; caches live in the system temp dir, never in the project.
 - **One visibility domain.** std, dependencies and app code get identical treatment. There is no "trusted std" tier — see §12.
 - **The checker is fast by construction, not by tuning.** Structural types need no cross-module unification: a module checks against the flattened signatures of what it calls, in parallel, and a touched file re-checks alone. Exclusivity checks (§15.1) are per-function local. There is no whole-program type fixpoint anywhere in the pipeline.
-- **No backend to build.** zap compiles to itself: an artifact is the zap host binary stamped with the packed, reachable source of your program (§18.1) and run in-process at startup. Nothing else — no LLVM, no Cranelift, no external toolchain — stands between your source and the machine.
+- **One codegen backend.** zap lowers to LLVM IR in-process (llvm-sys), verifies, and emits native machine code (§18.1). The artifact is machine code, not an interpreter hosting packed source.
 
 ---
 
@@ -636,9 +636,10 @@ dist/release/<name>        /// zap build --release
 dist/debug/<name>.exe      /// --target=windows
 ```
 
-The profile selects the output directory only — the artifact is the same stamped host binary either way: nothing is compiled at build time, so there is no -O0/-O2 distinction to make.
+The profile selects the output directory and the optimization level — `dist/debug` runs the LLVM pipeline at -O0, `dist/release` at -O2.
 
-- **linux / windows:** one static executable per platform. License headers ride inside the binary as a comment section. The native renderer is statically linked Rust: Wayland (wl_shm + xdg-shell, real server-side decorations) on Linux; X11 is not used. Windows uses Win32 GDI. The executable is the zap host binary (the full Rust toolchain runtime) with the project source tree packed into a `ZAPP` footer archive; at startup the host extracts it to a content-keyed cache dir and runs `main` in-process. No external compiler, linker or runtime is involved at build or run time.
+- **linux / windows:** one executable per platform, compiled to native machine code by LLVM (llvm-sys is the compiler's own dependency — codegen emits LLVM IR in-process, verifies it, and emits an object through the target machine; the system linker drives the final link). Only base system libraries (libc, libm — §3.6) remain dynamic. License headers ride inside the binary as a comment section. Native UI is statically linked Rust: Wayland (wl_shm + xdg-shell, real server-side decorations) on Linux; X11 is not used. Windows uses Win32 GDI. There is no interpreter, no packed source archive, no host binary in the artifact — the program is machine code (§12: only code reachable from `main` is compiled into it; §21: binary size = sum of what you called).
+- **Build = check + codegen (§4 pipeline).** Checker errors are compile errors — no artifact without a clean check. `zap run` and `zap test` execute the same programs on the in-process interpreter for fast feedback; the compiled artifact and the interpreter agree on semantics.
 
 ### 18.2 Signing
 
@@ -769,7 +770,7 @@ The same flattening removes repetition anywhere the compiler can see it: repeate
 - **Under 5 seconds** for a full build; incremental much faster.
 - Parallel compilation by module; incremental content-hashed caches in the system temp dir.
 - Generics monomorphize per-called-instantiation only (§10); the inclusion rule guarantees no unused instantiations.
-- No backend of its own: the artifact is the host binary plus packed reachable source (§18.1); nothing to tune, nothing to link.
+- LLVM does the heavy lifting (instruction selection, register allocation, -O0/-O2); the LLVM pipeline runs in-process via llvm-sys, so nothing to shell out to and no verify-via.
 - Binary size = sum of what you called. Nothing else.
 - Precompiled module state; no repeated import-graph re-parsing.
 
