@@ -10,7 +10,14 @@ use std::sync::{Arc, Condvar, Mutex};
 pub enum TypeRepr {
     Int,
     Float,
+    /// `str` — the abstract string type; any UTF encoding satisfies it
     Str,
+    /// `str8` — explicitly UTF-8-backed str
+    Str8,
+    /// `str16` — explicitly UTF-16-backed str
+    Str16,
+    /// `str32` — explicitly UTF-32-backed str
+    Str32,
     Bool,
     Bytes,
     List(Box<TypeRepr>),
@@ -41,6 +48,9 @@ impl TypeRepr {
             TypeRepr::Int => "int".into(),
             TypeRepr::Float => "float".into(),
             TypeRepr::Str => "str".into(),
+            TypeRepr::Str8 => "str8".into(),
+            TypeRepr::Str16 => "str16".into(),
+            TypeRepr::Str32 => "str32".into(),
             TypeRepr::Bool => "bool".into(),
             TypeRepr::Bytes => "bytes".into(),
             TypeRepr::List(t) => format!("List({})", t.name()),
@@ -83,6 +93,10 @@ pub enum Value {
         start: usize,
         len: usize,
     },
+    /// `str16` — UTF-16 code units
+    Str16(Arc<Mutex<Vec<u16>>>),
+    /// `str32` — UTF-32 code points
+    Str32(Arc<Mutex<Vec<u32>>>),
     Bool(bool),
     /// unnamed tuple — also serves as list element storage via List
     Tuple(Arc<Mutex<Vec<Value>>>),
@@ -272,8 +286,72 @@ impl ChannelShared {
 }
 
 impl Value {
+    /// `str` auto-picks the smallest UTF encoding by byte size:
+    /// UTF-8 vs UTF-16*2 vs UTF-32*4, ties go to UTF-8.
     pub fn str(s: impl Into<String>) -> Value {
+        let s = s.into();
+        let u8len = s.len();
+        let u16len = s.encode_utf16().count() * 2;
+        let u32len = s.chars().count() * 4;
+        if u16len < u8len && u16len <= u32len {
+            Value::Str16(Arc::new(Mutex::new(s.encode_utf16().collect())))
+        } else if u32len < u8len {
+            Value::Str32(Arc::new(Mutex::new(
+                s.chars().map(|c| c as u32).collect(),
+            )))
+        } else {
+            Value::Str(Arc::new(Mutex::new(s)))
+        }
+    }
+
+    /// `str8(...)` — force UTF-8 storage regardless of content.
+    pub fn str8(s: impl Into<String>) -> Value {
         Value::Str(Arc::new(Mutex::new(s.into())))
+    }
+
+    /// `str16(...)` — encode to UTF-16 code units.
+    pub fn str16(s: impl Into<String>) -> Value {
+        Value::Str16(Arc::new(Mutex::new(
+            s.into().encode_utf16().collect(),
+        )))
+    }
+
+    /// `str32(...)` — encode to UTF-32 code points.
+    pub fn str32(s: impl Into<String>) -> Value {
+        Value::Str32(Arc::new(Mutex::new(
+            s.into().chars().map(|c| c as u32).collect(),
+        )))
+    }
+
+    /// Decode UTF-16 code units to a UTF-8 String (surrogate pairs joined,
+    /// lone surrogates become U+FFFD).
+    pub fn decode_utf16(units: &[u16]) -> String {
+        let mut out = String::new();
+        let mut i = 0;
+        while i < units.len() {
+            let u = units[i];
+            if (0xD800..0xDC00).contains(&u)
+                && i + 1 < units.len()
+                && (0xDC00..0xE000).contains(&units[i + 1])
+            {
+                let cp = 0x10000 + (((u as u32 - 0xD800) << 10) | (units[i + 1] as u32 - 0xDC00));
+                out.push(char::from_u32(cp).unwrap_or('\u{FFFD}'));
+                i += 2;
+            } else {
+                out.push(char::from_u32(u as u32).unwrap_or('\u{FFFD}'));
+                i += 1;
+            }
+        }
+        out
+    }
+
+    /// Decode UTF-32 code points to a UTF-8 String (invalid scalars become
+    /// U+FFFD).
+    pub fn decode_utf32(units: &[u32]) -> String {
+        units
+            .iter()
+            .map(|&u| char::from_u32(u).unwrap_or('\u{FFFD}'))
+            .collect()
     }
 
     /// Read a borrowed `&str` slice's content (§7.2). A slice whose
@@ -297,9 +375,12 @@ impl Value {
         self.str_view().unwrap_or_else(|| self.display())
     }
 
-    /// An owned str or a borrowed &str slice (§7.2).
+    /// An owned str (any UTF encoding) or a borrowed &str slice (§7.2).
     pub fn is_str_like(&self) -> bool {
-        matches!(self, Value::Str(_) | Value::StrSlice { .. })
+        matches!(
+            self,
+            Value::Str(_) | Value::StrSlice { .. } | Value::Str16(_) | Value::Str32(_)
+        )
     }
 
     pub fn truthy(&self) -> bool {
@@ -309,6 +390,8 @@ impl Value {
             Value::BigInt(b) => !b.is_zero(),
             Value::Float(f) => *f != 0.0,
             Value::Str(s) => !s.lock().unwrap().is_empty(),
+            Value::Str16(s) => !s.lock().unwrap().is_empty(),
+            Value::Str32(s) => !s.lock().unwrap().is_empty(),
             Value::StrSlice { .. } => self.str_view().map(|t| !t.is_empty()).unwrap_or(false),
             Value::List(l) => !l.lock().unwrap().is_empty(),
             Value::Map(m) => !m.lock().unwrap().is_empty(),
@@ -329,7 +412,7 @@ impl Value {
         match self {
             Value::Int(_) | Value::BigInt(_) => TypeRepr::Int,
             Value::Float(_) => TypeRepr::Float,
-            Value::Str(_) => TypeRepr::Str,
+            Value::Str(_) | Value::Str16(_) | Value::Str32(_) => TypeRepr::Str,
             Value::StrSlice { .. } => TypeRepr::Ref(Box::new(TypeRepr::Str)),
             Value::Bool(_) => TypeRepr::Bool,
             Value::Tuple(t) => TypeRepr::Tuple(
@@ -395,7 +478,13 @@ impl Value {
             TypeRepr::Null => matches!(self, Value::Nothing),
             TypeRepr::Int => matches!(self, Value::Int(_) | Value::BigInt(_)),
             TypeRepr::Float => matches!(self, Value::Float(_) | Value::Int(_)),
-            TypeRepr::Str => matches!(self, Value::Str(_)),
+            TypeRepr::Str => matches!(
+                self,
+                Value::Str(_) | Value::StrSlice { .. } | Value::Str16(_) | Value::Str32(_)
+            ),
+            TypeRepr::Str8 => matches!(self, Value::Str(_) | Value::StrSlice { .. }),
+            TypeRepr::Str16 => matches!(self, Value::Str16(_)),
+            TypeRepr::Str32 => matches!(self, Value::Str32(_)),
             TypeRepr::Bool => matches!(self, Value::Bool(_)),
             TypeRepr::Bytes => false,
             TypeRepr::Func => matches!(self, Value::Func(_)),
@@ -470,6 +559,8 @@ impl Value {
                 }
             }
             Value::Str(s) => s.lock().unwrap().clone(),
+            Value::Str16(s) => Self::decode_utf16(&s.lock().unwrap()),
+            Value::Str32(s) => Self::decode_utf32(&s.lock().unwrap()),
             Value::StrSlice { .. } => self.as_str_view(),
             Value::Bool(b) => b.to_string(),
             Value::Tuple(t) => {
@@ -586,12 +677,9 @@ pub fn values_equal(a: &Value, b: &Value) -> bool {
         }
         (Value::Float(x), Value::Float(y)) => x == y,
         (Value::Str(x), Value::Str(y)) => *x.lock().unwrap() == *y.lock().unwrap(),
-        (Value::Str(_), Value::StrSlice { .. }) | (Value::StrSlice { .. }, Value::Str(_)) => {
-            a.as_str_view() == b.as_str_view()
-        }
-        (Value::StrSlice { .. }, Value::StrSlice { .. }) => {
-            a.as_str_view() == b.as_str_view()
-        }
+        (Value::Str16(x), Value::Str16(y)) => *x.lock().unwrap() == *y.lock().unwrap(),
+        (Value::Str32(x), Value::Str32(y)) => *x.lock().unwrap() == *y.lock().unwrap(),
+        (a, b) if a.is_str_like() && b.is_str_like() => a.as_str_view() == b.as_str_view(),
         (Value::Bool(x), Value::Bool(y)) => x == y,
         (Value::Nothing, Value::Nothing) => true,
         (Value::Type(x), Value::Type(y)) => x == y,
@@ -1144,6 +1232,8 @@ const _: () = {
 pub fn deep_copy(v: &Value) -> Value {
     match v {
         Value::Str(s) => Value::Str(Arc::new(Mutex::new(s.lock().unwrap().clone()))),
+        Value::Str16(s) => Value::Str16(Arc::new(Mutex::new(s.lock().unwrap().clone()))),
+        Value::Str32(s) => Value::Str32(Arc::new(Mutex::new(s.lock().unwrap().clone()))),
         // a &str slice is a borrow — its handle shares the backing string
         Value::StrSlice { .. } => v.clone(),
         Value::Tuple(t) => Value::Tuple(Arc::new(Mutex::new(

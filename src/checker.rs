@@ -8,7 +8,8 @@ use std::collections::{HashMap, HashSet};
 
 /// Names that always resolve without declaration.
 const AMBIENT: &[&str] = &[
-    "print", "read", "readInto", "readDialogue", "assert", "typeof", "len", "str", "int",
+    "print", "read", "readInto", "readDialogue", "assert", "typeof", "len", "str", "str8",
+    "str16", "str32", "int",
     "float", "env", "clock", "nav", "ui", "route", "onClick", "onInput", "weak", "channel", "spawn",
     "parallel", "zapYaml", "val", "shell", "file", "math", "json", "exit", "List", "Map", "null", "true",
     "false", "int", "float", "str", "bool", "bytes", "Err", "poison", "any", "args", "Box",
@@ -16,8 +17,8 @@ const AMBIENT: &[&str] = &[
 
 /// Bare builtins whose arguments are only read — never moved (§15.1).
 const BORROW_FNS: &[&str] = &[
-    "len", "str", "int", "float", "typeof", "assert", "weak", "exit", "read", "readDialogue",
-    "readInto", "Err", "channel", "route", "print",
+    "len", "str", "str8", "str16", "str32", "int", "float", "typeof", "assert", "weak", "exit",
+    "read", "readDialogue", "readInto", "Err", "channel", "route", "print",
 ];
 
 /// `ns.fn` pairs whose arguments are only read.
@@ -1001,7 +1002,7 @@ impl Checker<'_> {
         match t {
             TypeExpr::Named(n) => {
                 if !self.lookup(n)
-                    && !["int", "float", "str", "bool", "bytes", "null", "any", "Err", "List", "Map"].contains(&n.as_str())
+                    && !["int", "float", "str", "str8", "str16", "str32", "bool", "bytes", "null", "any", "Err", "List", "Map"].contains(&n.as_str())
                 {
                     self.warnings.push(format!("type `{n}` is not a known type value"));
                 }

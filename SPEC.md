@@ -1,6 +1,6 @@
 # Zappr Specification
 
-**Version:** 0.2.1
+**Version:** 0.2.2
 **Ownership:** Zappr is owned by AXIOM
 **Status:** In development.
 **License:** Apache-2.0
@@ -151,6 +151,18 @@ Fixed-width types are chosen by hand when perf or wire formats demand it; the co
 ### 7.2 Strings
 
 `str` is the default: owning, growable, refcounted. `"hi" + name` just works — there is no `.to_string()` battle. `&str` is the opt-in borrowed slice for zero-copy work, declared by hand.
+
+`str` picks its UTF encoding per value — UTF-8, UTF-16 or UTF-32, whichever is smallest in bytes (ties go to UTF-8). The choice is storage, not semantics: every `str` decodes to the same text, `+`, comparisons, `.len`, `.at`, `.slice`, interpolation and `print` behave identically across encodings, and `fnType(str)` accepts all of them.
+
+The concrete encodings are also explicit types for when you need to pin one:
+
+| Type | Storage | Check |
+|------|---------|-------|
+| `str8` | UTF-8 code units | `x.fnType(str8)` |
+| `str16` | UTF-16 code units | `x.fnType(str16)` |
+| `str32` | UTF-32 code points | `x.fnType(str32)` |
+
+`str8(x)`, `str16(x)`, `str32(x)` convert any value through its text form into the named encoding; `str(x)` converts back through the auto-pick. Lone surrogates in UTF-16 and invalid scalars in UTF-32 read as U+FFFD — never a crash.
 
 ### 7.3 Tuples
 

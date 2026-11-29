@@ -8,7 +8,7 @@
 
 Zappr is a compiled, fully native programming language. The tool is `zap`: one binary that is compiler, build driver, runner, package manager and formatter at once. There is no separate compiler entry point and no tooling split — `zap` is the only way in. Zappr yoinks the good parts of C, C++, TypeScript, Rust, Go and the rest, and leaves the bad parts. It compiles to Linux and Windows, all native. Native UI is built into the language, not bolted on. Configuration is one `Zappr.yaml`. Compile goal: under 5 seconds for a full build, incremental builds faster. Zappr is owned by AXIOM.
 
-> **Status:** `0.2.1` (in development)
+> **Status:** `0.2.2` (in development)
 
 ## Why
 
@@ -83,7 +83,7 @@ A name is declared exactly once, ever, in its scope tree. Redeclaration — incl
 |------|---------|-------------------|
 | `int` | arbitrary precision, grows by value on the fly — never overflows, never wraps | `i8` `i16` `i32` `i64` `u8` `u16` `u32` `u64` |
 | `float` | grows precision on the fly | `f32` `f64` |
-| `str` | owning, growable, refcounted | `&str` borrowed slice |
+| `str` | owning, growable, refcounted; auto-picks UTF-8/16/32 per value, smallest wins | `&str` borrowed slice; `str8`/`str16`/`str32` pin an encoding |
 
 Mixing coerces toward the bigger side (`int + i32` just works); real narrowing is an explicit `as u8` cast. Tuples are unlimited in arity and are the composition primitive: parameter lists, returns, type-argument lists and optionals are all tuples.
 

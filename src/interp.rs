@@ -1374,6 +1374,9 @@ impl Vm {
                 }
                 "float" | "f32" | "f64" => TypeRepr::Float,
                 "str" => TypeRepr::Str,
+                "str8" => TypeRepr::Str8,
+                "str16" => TypeRepr::Str16,
+                "str32" => TypeRepr::Str32,
                 "bool" => TypeRepr::Bool,
                 _ => {
                     // user type — look up its value
@@ -1659,7 +1662,7 @@ impl Vm {
         }
         // builtins / ambient namespaces
         match name {
-            "print" | "read" | "readInto" | "readDialogue" | "assert" | "typeof" | "len" | "str" | "int" | "float" | "env" | "clock" | "nav" | "ui" | "route" | "onClick" | "onInput" | "weak" | "channel" | "spawn" | "parallel" | "shell" | "file" | "math" | "json" | "exit" => {
+            "print" | "read" | "readInto" | "readDialogue" | "assert" | "typeof" | "len" | "str" | "str8" | "str16" | "str32" | "int" | "float" | "env" | "clock" | "nav" | "ui" | "route" | "onClick" | "onInput" | "weak" | "channel" | "spawn" | "parallel" | "shell" | "file" | "math" | "json" | "exit" => {
                 return Ok(Value::Func(Arc::new(FuncVal {
                     name: name.to_string(),
                     params: vec![],
@@ -1865,6 +1868,18 @@ impl Vm {
                     line: self.cur_line,
                 }),
             },
+            Value::Str16(_) | Value::Str32(_) => match name {
+                "len" => Ok(Value::Int(obj.as_str_view().chars().count() as i128)),
+                "upper" | "lower" | "trim" => self.method_call(
+                    &Value::str(obj.as_str_view()),
+                    name,
+                    vec![],
+                ),
+                _ => Err(RuntimeError {
+                    msg: format!("no field/method `{name}` on str"),
+                    line: self.cur_line,
+                }),
+            },
             Value::Type(t) => Ok(Value::Func(Arc::new(FuncVal {
                 name: format!("type.{}", t.name()),
                 params: vec![],
@@ -2022,28 +2037,15 @@ impl Vm {
 
     fn num_or_str_add(&mut self, l: &Value, r: &Value, _sub: bool) -> Result<Value, RuntimeError> {
         use crate::value::as_num;
-        if let (Value::Str(a), Value::Str(b)) = (l, r) {
-            let mut s = a.lock().unwrap().clone();
-            s.push_str(&b.lock().unwrap());
-            return Ok(Value::str(s));
-        }
-        // &str concatenates read-through — result is a fresh owned str (§7.2)
         if l.is_str_like() && r.is_str_like() {
             return Ok(Value::str(format!("{}{}", l.as_str_view(), r.as_str_view())));
         }
-        if let (Value::Str(a), b) = (l, r) {
-            if !matches!(b, Value::Str(_)) {
-                let mut s = a.lock().unwrap().clone();
-                s.push_str(&b.display());
-                return Ok(Value::str(s));
-            }
+        // str + non-str concatenates through display, any UTF encoding (§7)
+        if l.is_str_like() {
+            return Ok(Value::str(format!("{}{}", l.as_str_view(), r.display())));
         }
-        if let (a, Value::Str(b)) = (l, r) {
-            if !matches!(a, Value::Str(_)) {
-                let mut s = a.display();
-                s.push_str(&b.lock().unwrap());
-                return Ok(Value::str(s));
-            }
+        if r.is_str_like() {
+            return Ok(Value::str(format!("{}{}", l.display(), r.as_str_view())));
         }
         match (as_num(l), as_num(r)) {
             (Some(a), Some(b)) => Ok(crate::value::Num::to_value(a.add(b))),
@@ -2780,6 +2782,12 @@ impl Vm {
                     None => Ok(Value::Nothing),
                 }
             }
+            // str16/str32 methods decode to UTF-8 and run the str table —
+            // results re-encode through `str`'s auto-pick
+            (Value::Str16(_), _) | (Value::Str32(_), _) => {
+                let decoded = Value::str8(obj.as_str_view());
+                self.method_call_raw(&decoded, name, args)
+            }
             (Value::Channel(ch), "send") => {
                 if let Some(v) = args.first() {
                     self.escape_value(v);
@@ -2837,6 +2845,7 @@ impl Vm {
         let _ = ns;
         match name {
             "read" | "readInto" | "readDialogue" | "assert" | "typeof" | "len" | "str"
+            | "str8" | "str16" | "str32"
             | "int" | "float" | "weak" | "channel" | "exit" | "route" | "onClick" | "onInput" | "Err" => {
                 Ok(Some(self.builtin_dispatch(name, args.to_vec())?))
             }
@@ -3261,7 +3270,9 @@ impl Vm {
             }
             "typeof" => Ok(args.first().map(|v| Value::str(v.type_repr().name())).unwrap_or(Value::str("nothing"))),
             "len" => Ok(match args.first() {
-                Some(Value::Str(s)) => Value::Int(s.lock().unwrap().chars().count() as i128),
+                Some(v) if v.is_str_like() => {
+                    Value::Int(v.as_str_view().chars().count() as i128)
+                }
                 Some(Value::List(l)) => Value::Int(l.lock().unwrap().len() as i128),
                 Some(Value::Map(m)) => Value::Int(m.lock().unwrap().len() as i128),
                 Some(Value::Tuple(t)) => Value::Int(t.lock().unwrap().len() as i128),
@@ -3269,6 +3280,15 @@ impl Vm {
                 None => Value::Int(0),
             }),
             "str" => Ok(Value::str(args.first().map(|v| v.display()).unwrap_or_default())),
+            "str8" => Ok(Value::str8(
+                args.first().map(|v| v.as_str_view()).unwrap_or_default(),
+            )),
+            "str16" => Ok(Value::str16(
+                args.first().map(|v| v.as_str_view()).unwrap_or_default(),
+            )),
+            "str32" => Ok(Value::str32(
+                args.first().map(|v| v.as_str_view()).unwrap_or_default(),
+            )),
             "int" => Ok(match args.first() {
                 Some(Value::Int(i)) => Value::Int(*i),
                 Some(Value::BigInt(b)) => match b.to_i128() {
@@ -3276,8 +3296,8 @@ impl Vm {
                     None => Value::BigInt(b.clone()),
                 },
                 Some(Value::Float(f)) => Value::Int(*f as i128),
-                Some(Value::Str(s)) => {
-                    let t = s.lock().unwrap().trim().to_string();
+                Some(v) if v.is_str_like() => {
+                    let t = v.as_str_view().trim().to_string();
                     crate::value::int_from_dec(&t).to_value()
                 }
                 _ => Value::Int(0),
@@ -3285,7 +3305,9 @@ impl Vm {
             "float" => Ok(match args.first() {
                 Some(Value::Float(f)) => Value::Float(*f),
                 Some(Value::Int(i)) => Value::Float(*i as f64),
-                Some(Value::Str(s)) => Value::Float(s.lock().unwrap().parse().unwrap_or(0.0)),
+                Some(v) if v.is_str_like() => {
+                    Value::Float(v.as_str_view().parse().unwrap_or(0.0))
+                }
                 _ => Value::Float(0.0),
             }),
             "Err" => {
@@ -3482,6 +3504,9 @@ fn primitive_type(name: &str) -> Option<TypeRepr> {
         "int" | "i8" | "i16" | "i32" | "i64" | "u8" | "u16" | "u32" | "u64" => TypeRepr::Int,
         "float" | "f32" | "f64" => TypeRepr::Float,
         "str" => TypeRepr::Str,
+        "str8" => TypeRepr::Str8,
+        "str16" => TypeRepr::Str16,
+        "str32" => TypeRepr::Str32,
         "bool" => TypeRepr::Bool,
         "bytes" => TypeRepr::Bytes,
         "Err" => TypeRepr::Err,
@@ -3517,6 +3542,9 @@ fn default_for(t: &TypeRepr) -> Value {
         TypeRepr::Int => Value::Int(0),
         TypeRepr::Float => Value::Float(0.0),
         TypeRepr::Str => Value::str(""),
+        TypeRepr::Str8 => Value::str8(""),
+        TypeRepr::Str16 => Value::str16(""),
+        TypeRepr::Str32 => Value::str32(""),
         TypeRepr::Bool => Value::Bool(false),
         TypeRepr::List(_) => Value::List(Arc::new(Mutex::new(vec![]))),
         TypeRepr::Map(_, _) => Value::Map(Arc::new(Mutex::new(vec![]))),
@@ -3769,6 +3797,9 @@ impl<'a> JsonP<'a> {
 fn json_stringify(v: &Value) -> String {
     match v {
         Value::Str(s) => format!("\"{}\"", s.lock().unwrap().replace('"', "\\\"")),
+        Value::Str16(_) | Value::Str32(_) | Value::StrSlice { .. } => {
+            format!("\"{}\"", v.as_str_view().replace('"', "\\\""))
+        }
         Value::Int(i) => i.to_string(),
         Value::Float(f) => f.to_string(),
         Value::Bool(b) => b.to_string(),
