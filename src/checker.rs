@@ -33,6 +33,14 @@ const MUTATING_METHODS: &[&str] = &[
     "sort",
 ];
 
+/// Read-only method names — their arguments are borrowed, not moved (§15.1).
+/// Anything not listed here and not in MUTATING_METHODS still moves args.
+const BORROW_METHODS: &[&str] = &[
+    "at", "len", "contains", "indexOf", "slice", "startsWith", "endsWith", "upper", "lower",
+    "trim", "split", "join", "keys", "values", "first", "last", "replace", "has", "get",
+    "fnType", "recv",
+];
+
 /// Scalar types whose values copy instead of move (§15.1, §7.1).
 const SCALAR_TYS: &[&str] = &[
     "int", "i8", "i16", "i32", "i64", "u8", "u16", "u32", "u64", "float", "f32", "f64", "bool",
@@ -514,6 +522,10 @@ impl Checker<'_> {
                 }
             }
             Expr::Field { obj, name } => {
+                // read-only methods only borrow their arguments (§15.1)
+                if BORROW_METHODS.contains(&name.as_str()) {
+                    return false;
+                }
                 if let Expr::Ident(ns) = obj.as_ref() {
                     let full = format!("{ns}.{name}");
                     if BORROW_NS.contains(&full.as_str())
