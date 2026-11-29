@@ -3067,6 +3067,139 @@ impl Vm {
                     })))),
                 }
             }
+            "file.write" => {
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                let contents = args.get(1).map(|v| v.display()).unwrap_or_default();
+                match std::fs::write(&path, contents.as_bytes()) {
+                    Ok(_) => Ok(Some(Value::Nothing)),
+                    Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
+                        msg: e.to_string(),
+                        origin: "file.write".into(),
+                    })))),
+                }
+            }
+            "file.append" => {
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                let contents = args.get(1).map(|v| v.display()).unwrap_or_default();
+                let r = std::fs::OpenOptions::new()
+                    .create(true)
+                    .append(true)
+                    .open(&path)
+                    .and_then(|mut f| std::io::Write::write_all(&mut f, contents.as_bytes()));
+                match r {
+                    Ok(_) => Ok(Some(Value::Nothing)),
+                    Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
+                        msg: e.to_string(),
+                        origin: "file.append".into(),
+                    })))),
+                }
+            }
+            "file.list" => {
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                match std::fs::read_dir(&path) {
+                    Ok(rd) => {
+                        let mut names: Vec<Value> = rd
+                            .flatten()
+                            .map(|e| Value::str(e.file_name().to_string_lossy().to_string()))
+                            .collect();
+                        names.sort_by(|a, b| a.display().cmp(&b.display()));
+                        Ok(Some(Value::List(Arc::new(Mutex::new(names)))))
+                    }
+                    Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
+                        msg: e.to_string(),
+                        origin: "file.list".into(),
+                    })))),
+                }
+            }
+            "file.exists" => {
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                Ok(Some(Value::Bool(std::path::Path::new(&path).exists())))
+            }
+            "file.stat" => {
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                match std::fs::metadata(&path) {
+                    Ok(m) => {
+                        let mtime = m
+                            .modified()
+                            .ok()
+                            .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                            .map(|d| d.as_secs() as i128)
+                            .unwrap_or(0);
+                        let mut fields = Vec::new();
+                        fields.push((Value::str("size"), Value::Int(m.len() as i128)));
+                        fields.push((Value::str("isDir"), Value::Bool(m.is_dir())));
+                        fields.push((Value::str("isFile"), Value::Bool(m.is_file())));
+                        fields.push((Value::str("mtime"), Value::Int(mtime)));
+                        Ok(Some(Value::Map(Arc::new(Mutex::new(fields)))))
+                    }
+                    Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
+                        msg: e.to_string(),
+                        origin: "file.stat".into(),
+                    })))),
+                }
+            }
+            "file.mkdir" => {
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                match std::fs::create_dir_all(&path) {
+                    Ok(_) => Ok(Some(Value::Nothing)),
+                    Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
+                        msg: e.to_string(),
+                        origin: "file.mkdir".into(),
+                    })))),
+                }
+            }
+            "file.remove" => {
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                let r = if std::path::Path::new(&path).is_dir() {
+                    std::fs::remove_dir(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                match r {
+                    Ok(_) => Ok(Some(Value::Nothing)),
+                    Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
+                        msg: e.to_string(),
+                        origin: "file.remove".into(),
+                    })))),
+                }
+            }
+            "file.removeAll" => {
+                let path = args.first().map(|v| v.display()).unwrap_or_default();
+                let r = if std::path::Path::new(&path).is_dir() {
+                    std::fs::remove_dir_all(&path)
+                } else {
+                    std::fs::remove_file(&path)
+                };
+                match r {
+                    Ok(_) => Ok(Some(Value::Nothing)),
+                    Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
+                        msg: e.to_string(),
+                        origin: "file.removeAll".into(),
+                    })))),
+                }
+            }
+            "file.rename" => {
+                let from = args.first().map(|v| v.display()).unwrap_or_default();
+                let to = args.get(1).map(|v| v.display()).unwrap_or_default();
+                match std::fs::rename(&from, &to) {
+                    Ok(_) => Ok(Some(Value::Nothing)),
+                    Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
+                        msg: e.to_string(),
+                        origin: "file.rename".into(),
+                    })))),
+                }
+            }
+            "file.copy" => {
+                let from = args.first().map(|v| v.display()).unwrap_or_default();
+                let to = args.get(1).map(|v| v.display()).unwrap_or_default();
+                match std::fs::copy(&from, &to) {
+                    Ok(n) => Ok(Some(Value::Int(n as i128))),
+                    Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
+                        msg: e.to_string(),
+                        origin: "file.copy".into(),
+                    })))),
+                }
+            }
             "shell.run" => {
                 let cmd = args.first().map(|v| v.display()).unwrap_or_default();
                 match run_shell(&cmd) {
