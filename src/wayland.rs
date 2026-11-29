@@ -258,10 +258,16 @@ struct PointerListener {
 
 #[repr(C)]
 struct KeyboardListener {
+    /// wl_keyboard event order: keymap(0), enter(1), leave(2), key(3),
+    /// modifiers(4), repeat_info(5) — the compositor sends keymap and
+    /// modifiers as soon as the surface gains keyboard focus, so all six
+    /// slots must be present or libwayland aborts the connection.
+    keymap: unsafe extern "C" fn(*mut c_void, WlProxy, u32, i32, u32),
     enter: unsafe extern "C" fn(*mut c_void, WlProxy, u32, WlProxy, *mut c_void),
     leave: unsafe extern "C" fn(*mut c_void, WlProxy, u32, WlProxy),
     key: unsafe extern "C" fn(*mut c_void, WlProxy, u32, u32, u32, u32),
     modifiers: unsafe extern "C" fn(*mut c_void, WlProxy, u32, u32, u32, u32, u32),
+    repeat_info: unsafe extern "C" fn(*mut c_void, WlProxy, i32, i32),
     _pad: [usize; 8],
 }
 
@@ -397,7 +403,9 @@ unsafe extern "C" fn seat_caps(_d: *mut c_void, _s: WlProxy, caps: u32) {
     if caps & 2 != 0 && c.keyboard.is_null() {
         c.keyboard = unsafe { (c.f.marshal_ctor)(c.seat, 1, c.f.i_keyboard, 1, c.f.i_keyboard as *const c_void) };
         let l = Box::new(KeyboardListener {
+            keymap: kb_keymap,
             enter: kb_enter, leave: kb_leave, key: kb_key, modifiers: kb_mods,
+            repeat_info: kb_repeat,
             _pad: [0; 8],
         });
         unsafe {
@@ -407,6 +415,16 @@ unsafe extern "C" fn seat_caps(_d: *mut c_void, _s: WlProxy, caps: u32) {
     }
 }
 unsafe extern "C" fn seat_name(_d: *mut c_void, _s: WlProxy, _n: *const c_char) {}
+
+/// wl_keyboard.keymap — the compositor hands us a keymap fd we don't use
+/// (US layout is built in); close it so it doesn't leak per focus change.
+unsafe extern "C" fn kb_keymap(_d: *mut c_void, _kb: WlProxy, _format: u32, fd: i32, _size: u32) {
+    unsafe extern "C" { fn close(fd: i32) -> i32; }
+    unsafe { close(fd); }
+}
+
+/// wl_keyboard.repeat_info — rate/delay for held keys; accepted, unused.
+unsafe extern "C" fn kb_repeat(_d: *mut c_void, _kb: WlProxy, _rate: i32, _delay: i32) {}
 
 fn fixed(v: i32) -> i32 { v >> 8 }
 

@@ -103,12 +103,12 @@ fn build_cache_key(p: &Project, target: &str, release: bool) -> u64 {
 }
 
 fn build_inner(p: &Project, target: &str, release: bool, out: &std::path::Path) -> Result<(), String> {
-    if !matches!(target, "linux" | "linux-x86_64") {
+    if !matches!(target, "linux" | "linux-x86_64" | "windows" | "windows-x86_64") {
         return Err(format!(
-            "target '{target}' is not supported by the LLVM backend yet (linux-x86_64 only)"
+            "target '{target}' is not supported by the LLVM backend (linux-x86_64, windows-x86_64)"
         ));
     }
-    crate::llgen::compile(p, release, out)?;
+    crate::llgen::compile(p, release, out, target)?;
 
     // sign the artifact (§18.2) — trailer keeps the binary directly runnable
     if p.config.sign {
@@ -121,7 +121,162 @@ fn build_inner(p: &Project, target: &str, release: bool, out: &std::path::Path) 
         };
         std::fs::write(out, &signed).map_err(|e| format!("cannot write {}: {e}", out.display()))?;
     }
-    println!("built {} (native, x86_64-unknown-linux-gnu{})", out.display(),
+    let arch = if matches!(target, "windows" | "windows-x86_64") {
+        "x86_64-w64-windows-gnu"
+    } else {
+        "x86_64-unknown-linux-gnu"
+    };
+    println!("built {} (native, {}{})", out.display(), arch,
         if p.config.sign { ", signed" } else { "" });
     Ok(())
+}
+
+/// Link the emitted object with the runtime archive (§18.1): the archive
+/// is this crate built as a staticlib (renderer + zaprt), so the artifact
+/// needs nothing external but libc.
+pub fn link_artifact(obj: &std::path::Path, out: &std::path::Path, target: &str) -> Result<(), String> {
+    let rt = runtime_archive(target)?;
+    if matches!(target, "windows" | "windows-x86_64") {
+        link_windows(obj, &rt, out)
+    } else {
+        let status = std::process::Command::new("clang")
+            .arg(obj)
+            .arg(&rt)
+            .arg("-o").arg(out)
+            .args(["-lm", "-lpthread", "-ldl"])
+            .output()
+            .map_err(|e| format!("LLVM backend: cannot run clang linker: {e}"))?;
+        if !status.status.success() {
+            return Err(format!(
+                "LLVM backend: link failed:\n{}",
+                String::from_utf8_lossy(&status.stderr)
+            ));
+        }
+        Ok(())
+    }
+}
+
+/// Build (or reuse) the runtime staticlib for `target` (§18.1). Built with
+/// cargo from the compiler's own source: the Rust GUI runtime is part of
+/// the artifact, so the runtime archive rebuilds only when the compiler
+/// does. LTO is off and CGUs are wide so the archive stays module-shaped.
+fn runtime_archive(target: &str) -> Result<std::path::PathBuf, String> {
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    let base = std::env::var("XDG_CACHE_HOME").map(std::path::PathBuf::from).ok()
+        .or_else(|| std::env::var("HOME").map(|h| std::path::PathBuf::from(h).join(".cache")).ok())
+        .unwrap_or_else(std::env::temp_dir);
+    let windows = matches!(target, "windows" | "windows-x86_64");
+    let tdir = base.join("zap").join("runtime").join(if windows { "win" } else { "host" });
+    let _ = std::fs::create_dir_all(&tdir);
+    let a = if windows {
+        tdir.join("x86_64-pc-windows-gnu").join("release").join("libzapgui.a")
+    } else {
+        tdir.join("release").join("libzapgui.a")
+    };
+    if a.exists() {
+        return Ok(a);
+    }
+    let mut cmd = std::process::Command::new("cargo");
+    cmd.current_dir(manifest)
+        .arg("build").arg("--release").arg("--lib")
+        .arg("--no-default-features")
+        .env("CARGO_TARGET_DIR", &tdir)
+        .env("CARGO_PROFILE_RELEASE_LTO", "off")
+        .env("CARGO_PROFILE_RELEASE_CODEGEN_UNITS", "16")
+        .env("CARGO_PROFILE_RELEASE_DEBUG", "0");
+    if windows {
+        // the windows-gnu std must be installed for the active toolchain
+        cmd.arg("--target").arg("x86_64-pc-windows-gnu")
+            .env("RUSTUP_TOOLCHAIN", "stable");
+    }
+    let st = cmd.output().map_err(|e| format!("runtime archive: cannot run cargo: {e}"))?;
+    if !st.status.success() {
+        return Err(format!(
+            "runtime archive build failed:\n{}",
+            String::from_utf8_lossy(&st.stderr)
+        ));
+    }
+    if !a.exists() {
+        return Err(format!("runtime archive missing after build: {}", a.display()));
+    }
+    Ok(a)
+}
+
+/// Windows cross-link: lld-link with the mingw-w64 CRT (crt2.o, startup,
+/// libgcc) plus the import libraries Rust std and msvcrt need. The mingw
+/// runtime is discovered via ZAP_MINGW, ~/.local/zap-mingw, or the system
+/// /usr prefix (SPEC §18.1.3).
+fn link_windows(obj: &std::path::Path, rt: &std::path::Path, out: &std::path::Path) -> Result<(), String> {
+    let sys = mingw_sysroot()?;
+    let mg = sys.join("x86_64-w64-mingw32").join("lib");
+    let gccdir = std::fs::read_dir(sys.join("lib").join("gcc").join("x86_64-w64-mingw32"))
+        .map_err(|_| "windows target: no lib/gcc/x86_64-w64-mingw32 under the mingw prefix".to_string())?
+        .filter_map(|e| e.ok())
+        .find(|e| e.path().is_dir())
+        .map(|e| e.path())
+        .ok_or_else(|| "windows target: empty lib/gcc/x86_64-w64-mingw32".to_string())?;
+    let args: Vec<String> = vec![
+        "-out:".to_string() + &out.display().to_string(),
+        "-entry:mainCRTStartup".into(),
+        "-subsystem:console".into(),
+        obj.display().to_string(),
+        mg.join("crt2.o").display().to_string(),
+        gccdir.join("crtbegin.o").display().to_string(),
+        mg.join("libmingw32.a").display().to_string(),
+        gccdir.join("libgcc.a").display().to_string(),
+        gccdir.join("libgcc_eh.a").display().to_string(),
+        mg.join("libmingwex.a").display().to_string(),
+        rt.display().to_string(),
+        mg.join("libmsvcrt.a").display().to_string(),
+        mg.join("libkernel32.a").display().to_string(),
+        mg.join("libuser32.a").display().to_string(),
+        mg.join("libgdi32.a").display().to_string(),
+        mg.join("libshell32.a").display().to_string(),
+        mg.join("libcomdlg32.a").display().to_string(),
+        mg.join("libwinmm.a").display().to_string(),
+        mg.join("libimm32.a").display().to_string(),
+        mg.join("libdwmapi.a").display().to_string(),
+        mg.join("libuxtheme.a").display().to_string(),
+        mg.join("libadvapi32.a").display().to_string(),
+        mg.join("libws2_32.a").display().to_string(),
+        mg.join("libbcrypt.a").display().to_string(),
+        mg.join("libuserenv.a").display().to_string(),
+        mg.join("libntdll.a").display().to_string(),
+        mg.join("libcfgmgr32.a").display().to_string(),
+        mg.join("librpcrt4.a").display().to_string(),
+        mg.join("libsynchronization.a").display().to_string(),
+        gccdir.join("crtend.o").display().to_string(),
+    ];
+    let status = std::process::Command::new("lld-link")
+        .args(&args)
+        .output()
+        .map_err(|e| format!("LLVM backend: cannot run lld-link: {e}"))?;
+    if !status.status.success() {
+        return Err(format!(
+            "LLVM backend: link failed:\n{}",
+            String::from_utf8_lossy(&status.stderr)
+        ));
+    }
+    Ok(())
+}
+
+fn mingw_sysroot() -> Result<std::path::PathBuf, String> {
+    if let Some(p) = std::env::var_os("ZAP_MINGW") {
+        let p = std::path::PathBuf::from(p);
+        if p.join("x86_64-w64-mingw32").join("lib").join("crt2.o").exists() {
+            return Ok(p);
+        }
+        return Err(format!("ZAP_MINGW={} has no x86_64-w64-mingw32/lib/crt2.o", p.display()));
+    }
+    if let Ok(home) = std::env::var("HOME") {
+        let p = std::path::PathBuf::from(&home).join(".local").join("zap-mingw");
+        if p.join("x86_64-w64-mingw32").join("lib").join("crt2.o").exists() {
+            return Ok(p);
+        }
+    }
+    let p = std::path::PathBuf::from("/usr");
+    if p.join("x86_64-w64-mingw32").join("lib").join("crt2.o").exists() {
+        return Ok(p);
+    }
+    Err("windows target: mingw-w64 runtime not found — install it to ~/.local/zap-mingw (usr tree with x86_64-w64-mingw32/lib/crt2.o) or set ZAP_MINGW".into())
 }
