@@ -2667,9 +2667,9 @@ fn emit_object(ir: &str, obj: &Path, release: bool) -> Result<(), String> {
     use llvm_sys::analysis::{LLVMVerifyModule, LLVMVerifierFailureAction};
     use llvm_sys::core::{
         LLVMContextCreate, LLVMContextDispose, LLVMCreateMemoryBufferWithMemoryRangeCopy,
-        LLVMDisposeMessage, LLVMDisposeModule,
+        LLVMDisposeMemoryBuffer, LLVMDisposeMessage, LLVMDisposeModule,
     };
-    use llvm_sys::ir_reader::LLVMParseIRInContext;
+    use llvm_sys::ir_reader::LLVMParseIRInContext2;
     use llvm_sys::target_machine::{
         LLVMCodeGenFileType, LLVMCodeGenOptLevel, LLVMCodeModel, LLVMCreateTargetMachine,
         LLVMDisposeTargetMachine, LLVMGetDefaultTargetTriple, LLVMGetTargetFromTriple,
@@ -2680,7 +2680,6 @@ fn emit_object(ir: &str, obj: &Path, release: bool) -> Result<(), String> {
         LLVMInitializeX86TargetMC,
     };
 
-    #[allow(deprecated)]
     unsafe {
         LLVMInitializeX86TargetInfo();
         LLVMInitializeX86Target();
@@ -2696,10 +2695,19 @@ fn emit_object(ir: &str, obj: &Path, release: bool) -> Result<(), String> {
             mname.as_ptr(),
         );
         let mut module = std::ptr::null_mut();
-        if LLVMParseIRInContext(ctx, buf, &mut module, std::ptr::null_mut()) != 0 {
+        let mut perr: *mut std::os::raw::c_char = std::ptr::null_mut();
+        if LLVMParseIRInContext2(ctx, buf, &mut module, &mut perr) != 0 {
+            let msg = if perr.is_null() {
+                "generated IR does not parse".to_string()
+            } else {
+                CStr::from_ptr(perr).to_string_lossy().into_owned()
+            };
+            if !perr.is_null() { LLVMDisposeMessage(perr); }
+            LLVMDisposeMemoryBuffer(buf);
             LLVMContextDispose(ctx);
-            return Err("LLVM backend: internal error — generated IR does not parse".into());
+            return Err(format!("LLVM backend: {msg}"));
         }
+        LLVMDisposeMemoryBuffer(buf);
         if LLVMVerifyModule(
             module,
             LLVMVerifierFailureAction::LLVMReturnStatusAction,
