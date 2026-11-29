@@ -8,7 +8,7 @@
 
 Zappr is a compiled, fully native programming language. The tool is `zap`: one binary that is compiler, build driver, runner, package manager and formatter at once. There is no separate compiler entry point and no tooling split — `zap` is the only way in. Zappr yoinks the good parts of C, C++, TypeScript, Rust, Go and the rest, and leaves the bad parts. It compiles to Linux and Windows, all native. Native UI is built into the language, not bolted on. Configuration is one `Zappr.yaml`. Compile goal: under 5 seconds for a full build, incremental builds faster. Zappr is owned by AXIOM.
 
-> **Status:** `0.2.0` (in development)
+> **Status:** `0.2.1` (in development)
 
 ## Why
 
