@@ -16,6 +16,7 @@ mod value;
 
 mod astcache;
 mod fold;
+mod llgen;
 
 use std::path::Path;
 use std::process::ExitCode;
@@ -65,20 +66,6 @@ fn dispatch(cmd: &str, rest: &[String]) -> Result<(), String> {
         "fmt" => cmd_fmt(rest),
         "verify" => cmd_verify(rest),
         "copyright" => cmd_copyright(rest),
-        "__hostblob" => {
-            #[cfg(unix)]
-            {
-                let mut it = rest.iter();
-                let target = it.next().map(String::as_str).unwrap_or("");
-                let file = it.next().map(String::as_str).unwrap_or("");
-                codegen::make_host_blob(target, file)
-                    .map(|_| ())
-            }
-            #[cfg(not(unix))]
-            {
-                Err("__hostblob is a maintainer command — run it with the zap builder binary".into())
-            }
-        }
         other => cmd_custom(other, rest),
     }
 }
@@ -388,7 +375,7 @@ fn cmd_build(rest: &[String]) -> Result<(), String> {
         .unwrap_or_else(|| {
             if cfg!(windows) { "windows".into() } else { "linux".into() }
         });
-    codegen::build(&p, &mut project::vm_for(&p)?, &target, release)
+    codegen::build(&p, &target, release)
 }
 
 fn cmd_check(_rest: &[String]) -> Result<(), String> {

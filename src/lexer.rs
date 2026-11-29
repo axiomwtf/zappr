@@ -275,6 +275,10 @@ impl<'a> Lexer<'a> {
                             s.push_str("\\{");
                             self.bump();
                         }
+                        Some(b'e') | Some(b'E') => {
+                            s.push('\u{1b}');
+                            self.bump();
+                        }
                         Some(other) => {
                             s.push('\\');
                             s.push(other as char);
