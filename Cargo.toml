@@ -8,7 +8,7 @@ description = "Zappr compiler and toolchain: one binary, compiler, build driver,
 [lib]
 name = "zapgui"
 path = "src/lib.rs"
-crate-type = ["rlib"]
+crate-type = ["rlib", "staticlib"]
 
 [[bin]]
 name = "zap"
@@ -18,7 +18,14 @@ path = "src/main.rs"
 lto = true
 codegen-units = 1
 
+[features]
+default = ["toolchain"]
+# compiler-toolchain deps: the runtime staticlib (lib target built with
+# --no-default-features) never touches them, so cross builds don't need
+# a windows C toolchain for LLVM's build script
+toolchain = ["dep:llvm-sys", "dep:ed25519-dalek", "dep:getrandom"]
+
 [dependencies]
-ed25519-dalek = "2"
-getrandom = "0.3"
-llvm-sys = "231"
+ed25519-dalek = { version = "2", optional = true }
+getrandom = { version = "0.3", optional = true }
+llvm-sys = { version = "231", optional = true }

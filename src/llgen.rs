@@ -41,15 +41,21 @@ declare void @free(ptr)
 declare i64 @strlen(ptr)
 declare ptr @memcpy(ptr, ptr, i64)
 declare i32 @snprintf(ptr, i64, ptr, ...)
-declare i32 @fputs(ptr, ptr)
-declare i64 @fwrite(ptr, i64, i64, ptr)
-declare i32 @fflush(ptr)
 declare i64 @strtoll(ptr, ptr, i32)
 declare double @strtod(ptr, ptr)
 declare i32 @strcmp(ptr, ptr)
 declare void @exit(i32)
-@stdout = external global ptr
-@stderr = external global ptr
+; stdout/stderr go through the runtime archive — no libc FILE symbols
+; in generated code (portable across glibc and msvcrt, §18.1)
+declare void @zaprt_write(ptr %p, i64 %n, i64 %err)
+; native GUI runtime (§16): element values are boxes with tag 9 (UI),
+; a = element id in the runtime registry. All-zaprt ABI: boxes in, box out.
+declare ptr @zaprt_ui_window(ptr %title, ptr %w, ptr %h)
+declare ptr @zaprt_ui_add(ptr %parent, ptr %kind, ptr %arg)
+declare ptr @zaprt_ui_set(ptr %el, ptr %name, ptr %val)
+declare ptr @zaprt_ui_get(ptr %el, ptr %name)
+declare ptr @zaprt_ui_on(ptr %el, ptr %event, ptr %fnptr, ptr %env)
+declare ptr @zaprt_ui_run(ptr %el, i64 %efficient, i64 %frame_ms)
 
 @.m_ovf   = private constant [28 x i8] c"zap: int overflow (bigints)\00"
 @.m_type  = private constant [18 x i8] c"zap: type error: \00"
@@ -83,6 +89,7 @@ declare void @exit(i32)
 @.tn_map  = private constant [4 x i8] c"map\00"
 @.tn_tuple = private constant [6 x i8] c"tuple\00"
 @.tn_func = private constant [5 x i8] c"func\00"
+@.tn_ui = private constant [3 x i8] c"ui\00"
 @.tn_unknown = private constant [8 x i8] c"unknown\00"
 
 declare {i128, i1} @llvm.sadd.with.overflow.i128(i128, i128)
@@ -317,20 +324,18 @@ out:
 }
 
 define internal void @zap_panic(ptr %msg) {
-  %sp = load ptr, ptr @stderr
-  call i32 @fputs(ptr %msg, ptr %sp)
-  call i32 @fputs(ptr @.m_nl, ptr %sp)
-  call i32 @fflush(ptr %sp)
+  %l = call i64 @strlen(ptr %msg)
+  call void @zaprt_write(ptr %msg, i64 %l, i64 1)
+  call void @zaprt_write(ptr @.m_nl, i64 1, i64 1)
   call void @exit(i32 101)
   unreachable
 }
 
 define internal void @zap_type_panic(ptr %what, ptr %l, ptr %r) {
-  %sp = load ptr, ptr @stderr
-  call i32 @fputs(ptr @.m_type, ptr %sp)
-  call i32 @fputs(ptr %what, ptr %sp)
-  call i32 @fputs(ptr @.m_nl, ptr %sp)
-  call i32 @fflush(ptr %sp)
+  call void @zaprt_write(ptr @.m_type, i64 17, i64 1)
+  %l2 = call i64 @strlen(ptr %what)
+  call void @zaprt_write(ptr %what, i64 %l2, i64 1)
+  call void @zaprt_write(ptr @.m_nl, i64 1, i64 1)
   call void @exit(i32 101)
   unreachable
 }
@@ -1483,6 +1488,7 @@ entry:
     i64 6, label %r6
     i64 7, label %r7
     i64 8, label %r8
+    i64 9, label %r9
   ]
 r0:
   br label %mk
@@ -1502,6 +1508,8 @@ r7:
   br label %mk
 r8:
   br label %mk
+r9:
+  br label %mk
 other:
   br label %mk
 mk:
@@ -1514,8 +1522,9 @@ mk:
              [ @.tn_map, %r6 ],
              [ @.tn_tuple, %r7 ],
              [ @.tn_func, %r8 ],
+             [ @.tn_ui, %r9 ],
              [ @.tn_unknown, %other ]
-  %ln = phi i64 [ 7, %r0 ], [ 3, %r1 ], [ 5, %r2 ], [ 4, %r3 ], [ 3, %r4 ], [ 4, %r5 ], [ 3, %r6 ], [ 5, %r7 ], [ 4, %r8 ], [ 8, %other ]
+  %ln = phi i64 [ 7, %r0 ], [ 3, %r1 ], [ 5, %r2 ], [ 4, %r3 ], [ 3, %r4 ], [ 4, %r5 ], [ 3, %r6 ], [ 5, %r7 ], [ 4, %r8 ], [ 2, %r9 ], [ 8, %other ]
   %res = call ptr @zap_new_str(ptr %nm, i64 %ln)
   ret ptr %res
 }
@@ -1596,10 +1605,8 @@ entry:
   %s = call ptr @zap_str_of(ptr %v)
   %p = call ptr @zap_str_data(ptr %s)
   %n = call i64 @zap_str_len(ptr %s)
-  %sp = load ptr, ptr @stdout
-  call i32 @fwrite(ptr %p, i64 1, i64 %n, ptr %sp)
-  call i32 @fwrite(ptr @.m_nl, i64 1, i64 1, ptr %sp)
-  call i32 @fflush(ptr %sp)
+  call void @zaprt_write(ptr %p, i64 %n, i64 0)
+  call void @zaprt_write(ptr @.m_nl, i64 1, i64 0)
   call void @zap_release(ptr %s)
   ret void
 }
@@ -1609,9 +1616,7 @@ entry:
   %s = call ptr @zap_str_of(ptr %v)
   %p = call ptr @zap_str_data(ptr %s)
   %n = call i64 @zap_str_len(ptr %s)
-  %sp = load ptr, ptr @stdout
-  call i32 @fwrite(ptr %p, i64 1, i64 %n, ptr %sp)
-  call i32 @fflush(ptr %sp)
+  call void @zaprt_write(ptr %p, i64 %n, i64 0)
   call void @zap_release(ptr %s)
   ret void
 }
@@ -1621,9 +1626,7 @@ entry:
   %s = call ptr @zap_str_of(ptr %v)
   %p = call ptr @zap_str_data(ptr %s)
   %n = call i64 @zap_str_len(ptr %s)
-  %sp = load ptr, ptr @stderr
-  call i32 @fwrite(ptr %p, i64 1, i64 %n, ptr %sp)
-  call i32 @fflush(ptr %sp)
+  call void @zaprt_write(ptr %p, i64 %n, i64 1)
   call void @zap_release(ptr %s)
   ret void
 }
@@ -1633,10 +1636,8 @@ entry:
   %s = call ptr @zap_str_of(ptr %v)
   %p = call ptr @zap_str_data(ptr %s)
   %n = call i64 @zap_str_len(ptr %s)
-  %sp = load ptr, ptr @stderr
-  call i32 @fwrite(ptr %p, i64 1, i64 %n, ptr %sp)
-  call i32 @fwrite(ptr @.m_nl, i64 1, i64 1, ptr %sp)
-  call i32 @fflush(ptr %sp)
+  call void @zaprt_write(ptr %p, i64 %n, i64 1)
+  call void @zaprt_write(ptr @.m_nl, i64 1, i64 1)
   call void @zap_release(ptr %s)
   ret void
 }
@@ -1689,6 +1690,11 @@ struct Gen {
     module: String,
     _multi: bool,
     term: bool,
+    /// §16 renderer settings, baked into zaprt_ui_run calls
+    efficient: bool,
+    frame_ms: u32,
+    /// next callback fn number
+    cb_count: u32,
 }
 
 impl Gen {
@@ -1699,6 +1705,7 @@ impl Gen {
             fns, loops: vec![], out: String::new(),
             tmp: 0, lbl: 0, strc: 0, dead: 0,
             module: String::new(), _multi: multi, term: false,
+            efficient: true, frame_ms: 0, cb_count: 0,
         }
     }
 
@@ -1923,7 +1930,7 @@ impl Gen {
             Expr::DeclArg { .. } => Err("LLVM backend: read(...) arguments are not supported yet in native builds".into()),
             Expr::NamedArg { .. } => Err("LLVM backend: named construction arguments are not supported yet in native builds".into()),
             Expr::RecordType { .. } => Err("LLVM backend: record types are not supported yet in native builds".into()),
-            Expr::Callback { .. } => Err("LLVM backend: callback blocks are not supported yet in native builds".into()),
+            Expr::Callback { call, body } => self.compile_callback(call, body),
         }
     }
 
@@ -2002,7 +2009,15 @@ impl Gen {
             self.line(&format!("call void @zap_release(ptr {ov})"));
             return Ok(r);
         }
-        Err(format!("LLVM backend: record field '{name}' is not supported yet in native builds"))
+        // element property read (label.text etc., §16.1) — the runtime
+        // validates the tag and panics on non-UI objects
+        let ov = self.expr(obj)?;
+        let nb = self.str_box(name.as_bytes());
+        let r = self.tmp();
+        self.line(&format!("{r} = call ptr @zaprt_ui_get(ptr {ov}, ptr {nb})"));
+        self.line(&format!("call void @zap_release(ptr {ov})"));
+        self.line(&format!("call void @zap_release(ptr {nb})"));
+        Ok(r)
     }
 
     fn call(&mut self, callee: &Expr, args: &[Expr]) -> Result<String, String> {
@@ -2010,6 +2025,9 @@ impl Gen {
             if let Expr::Ident(ns) = &**obj {
                 if ns == "print" {
                     return self.print_call(name, args);
+                }
+                if ns == "ui" {
+                    return self.ui_call(name, args);
                 }
             }
             return self.method_call(obj, name, args);
@@ -2062,6 +2080,199 @@ impl Gen {
         Err("LLVM backend: only plain function and method calls are supported yet in native builds".into())
     }
 
+    /// `ui.window(...)` / `ui.run(...)` — the native GUI builtins (§16).
+    /// Lower to zaprt_* calls; the runtime archive carries the renderer.
+    fn ui_call(&mut self, name: &str, args: &[Expr]) -> Result<String, String> {
+        match name {
+            "window" => {
+                if args.is_empty() || args.len() > 3 {
+                    return Err("LLVM backend: ui.window takes (title, width?, height?)".into());
+                }
+                let title = self.expr(&args[0])?;
+                let w = match args.get(1) {
+                    Some(e) => self.expr(e)?,
+                    None => self.int_box(800),
+                };
+                let h = match args.get(2) {
+                    Some(e) => self.expr(e)?,
+                    None => self.int_box(600),
+                };
+                let r = self.tmp();
+                self.line(&format!(
+                    "{r} = call ptr @zaprt_ui_window(ptr {title}, ptr {w}, ptr {h})"
+                ));
+                // args are borrowed by the runtime; codegen owns them
+                self.line(&format!("call void @zap_release(ptr {title})"));
+                self.line(&format!("call void @zap_release(ptr {w})"));
+                self.line(&format!("call void @zap_release(ptr {h})"));
+                Ok(r)
+            }
+            "run" => {
+                let el = match args.first() {
+                    Some(e) => self.expr(e)?,
+                    None => "@zap_nothing".to_string(),
+                };
+                let r = self.tmp();
+                let eff = if self.efficient { 1 } else { 0 };
+                self.line(&format!(
+                    "{r} = call ptr @zaprt_ui_run(ptr {el}, i64 {eff}, i64 {})",
+                    self.frame_ms
+                ));
+                if !args.is_empty() {
+                    self.line(&format!("call void @zap_release(ptr {el})"));
+                }
+                Ok(r)
+            }
+            _ => Err(format!("LLVM backend: ui.{name} is not supported yet in native builds")),
+        }
+    }
+
+    fn int_box(&mut self, v: i64) -> String {
+        let r = self.tmp();
+        self.line(&format!("{r} = call ptr @zap_new(i64 1, i64 {v}, i64 0)"));
+        r
+    }
+
+    /* ---------- callbacks (§16.1): f(el) { ... } ---------- */
+
+    /// Lower a trailing callback block. The body compiles to a C-ABI
+    /// function `zapcb_N(env, event)` the runtime invokes from the event
+    /// loop; captured locals share the parent's storage through a pointer
+    /// table, so mutations are visible in both directions.
+    fn compile_callback(&mut self, call: &Expr, body: &[Stmt]) -> Result<String, String> {
+        let Expr::Call { callee, args } = call else {
+            return Err("LLVM backend: callback on non-call".into());
+        };
+        let (event, _el_arg) = match callee.as_ref() {
+            Expr::Ident(n) => (
+                match n.as_str() {
+                    "onClick" => "click",
+                    "onInput" => "input",
+                    other => {
+                        return Err(format!(
+                            "LLVM backend: callback builtin '{other}' is not supported yet in native builds"
+                        ))
+                    }
+                },
+                0,
+            ),
+            _ => {
+                return Err(
+                    "LLVM backend: callbacks on method calls are not supported yet in native builds"
+                        .into(),
+                )
+            }
+        };
+        // free identifiers: names the body reads or writes that it does
+        // not bind itself — resolved against the parent's cells
+        let mut bound = vec!["event".to_string()];
+        let mut free: Vec<String> = Vec::new();
+        collect_free(body, &mut bound, &mut free);
+        let mut caps: Vec<(String, String)> = Vec::new();
+        for n in &free {
+            let cell = self
+                .slot(n)
+                .ok_or_else(|| format!("LLVM backend: callback captures undefined variable '{n}'"))?;
+            caps.push((n.clone(), cell));
+        }
+        self.cb_count += 1;
+        let cb = format!("zapcb_{}", self.cb_count);
+        self.emit_callback(&cb, body, &caps)?;
+        let mut regs = Vec::new();
+        for a in args {
+            regs.push(self.expr(a)?);
+        }
+        let Some(el) = regs.first().cloned() else {
+            return Err("LLVM backend: callback needs an element argument".into());
+        };
+        for extra in regs.iter().skip(1) {
+            self.line(&format!("call void @zap_release(ptr {extra})"));
+        }
+        // env table: one pointer per capture — the parent's cell addresses
+        let env = if caps.is_empty() {
+            "null".to_string()
+        } else {
+            let sz = self.tmp();
+            self.line(&format!("{sz} = call ptr @malloc(i64 {})", caps.len() * 8));
+            for (i, (_, cell)) in caps.iter().enumerate() {
+                let gp = self.tmp();
+                self.line(&format!("{gp} = getelementptr ptr, ptr {sz}, i64 {i}"));
+                self.line(&format!("store ptr {cell}, ptr {gp}"));
+            }
+            sz
+        };
+        let ev = self.str_box(event.as_bytes());
+        let r = self.tmp();
+        self.line(&format!(
+            "{r} = call ptr @zaprt_ui_on(ptr {el}, ptr {ev}, ptr @{cb}, ptr {env})"
+        ));
+        self.line(&format!("call void @zap_release(ptr {el})"));
+        self.line(&format!("call void @zap_release(ptr {ev})"));
+        Ok(r)
+    }
+
+    /// Emit one callback function body into its own part, with the
+    /// parent's emission state saved around it.
+    fn emit_callback(&mut self, cb: &str, body: &[Stmt], caps: &[(String, String)]) -> Result<(), String> {
+        let saved_out = std::mem::take(&mut self.out);
+        let saved_scopes = std::mem::take(&mut self.scopes);
+        let saved_allocas = std::mem::take(&mut self.allocas);
+        let saved_slots = std::mem::take(&mut self.slots);
+        let saved_loops = std::mem::take(&mut self.loops);
+        let saved_term = self.term;
+        self.term = false;
+        self.out
+            .push_str(&format!("define internal void @{cb}(ptr %env, ptr %event) {{\nentry:\n"));
+        self.push_scope();
+        // captured cells: env[i] holds the address of the parent's cell
+        for (i, (name, _)) in caps.iter().enumerate() {
+            let ea = self.tmp();
+            self.out.push_str(&format!("  {ea} = getelementptr ptr, ptr %env, i64 {i}\n"));
+            let cell = self.tmp();
+            self.out.push_str(&format!("  {cell} = load ptr, ptr {ea}\n"));
+            self.scopes.last_mut().unwrap().insert(name.clone(), cell);
+        }
+        let evslot = self.alloca("ptr");
+        self.slots.push(evslot.clone());
+        self.line(&format!("store ptr %event, ptr {evslot}"));
+        self.scopes.last_mut().unwrap().insert("event".to_string(), evslot);
+        self.stmts(body)?;
+        if !self.term {
+            self.term_line("br label %zap.exit");
+        }
+        self.label("zap.exit");
+        let slots = self.slots.clone();
+        for s in &slots {
+            let lv = self.tmp();
+            self.line(&format!("{lv} = load ptr, ptr {s}"));
+            self.line(&format!("call void @zap_release(ptr {lv})"));
+        }
+        self.line("ret void");
+        self.out.push_str("}\n");
+        self.pop_scope();
+        let chunk = std::mem::take(&mut self.out);
+        let allocas = std::mem::take(&mut self.allocas);
+        let mut full = String::new();
+        if let Some(pos) = chunk.find("entry:\n") {
+            let ins = pos + "entry:\n".len();
+            full.push_str(&chunk[..ins]);
+            for a in &allocas {
+                full.push_str(a);
+            }
+            full.push_str(&chunk[ins..]);
+        } else {
+            full = chunk;
+        }
+        self.parts.push(full);
+        self.out = saved_out;
+        self.scopes = saved_scopes;
+        self.allocas = saved_allocas;
+        self.slots = saved_slots;
+        self.loops = saved_loops;
+        self.term = saved_term;
+        Ok(())
+    }
+
     fn print_call(&mut self, name: &str, args: &[Expr]) -> Result<String, String> {
         let sep = matches!(name, "nl" | "errNl" | "fmt");
         let joined = self.join_args(args, sep)?;
@@ -2107,6 +2318,32 @@ impl Gen {
     }
 
     fn method_call(&mut self, obj: &Expr, name: &str, args: &[Expr]) -> Result<String, String> {
+        // win.add.text("...") / win.add.button("...") — the GUI adder (§16):
+        // a nested field with the literal `add` means the middle segment is
+        // the parent element and the final name is the child kind
+        if let Expr::Field { obj: parent, name: mid } = obj {
+            if mid == "add" {
+                if args.len() > 1 {
+                    return Err("LLVM backend: add.<kind>() takes at most 1 argument".into());
+                }
+                let pv = self.expr(parent)?;
+                let arg = match args.first() {
+                    Some(e) => self.expr(e)?,
+                    None => "@zap_nothing".to_string(),
+                };
+                let kind = self.str_box(name.as_bytes());
+                let r = self.tmp();
+                self.line(&format!(
+                    "{r} = call ptr @zaprt_ui_add(ptr {pv}, ptr {kind}, ptr {arg})"
+                ));
+                self.line(&format!("call void @zap_release(ptr {pv})"));
+                self.line(&format!("call void @zap_release(ptr {kind})"));
+                if !args.is_empty() {
+                    self.line(&format!("call void @zap_release(ptr {arg})"));
+                }
+                return Ok(r);
+            }
+        }
         let ov = self.expr(obj)?;
         match name {
             "len" => {
@@ -2249,7 +2486,19 @@ impl Gen {
                 }
                 Ok(())
             }
-            Stmt::ReassignField { .. } => Err("LLVM backend: record field reassignment is not supported yet in native builds".into()),
+            Stmt::ReassignField { obj, field, value, .. } => {
+                // `/label.text = ...` — element property write (§16.1)
+                let slot = self.slot(obj)
+                    .ok_or_else(|| format!("LLVM backend: undefined variable '{obj}'"))?;
+                let el = self.tmp();
+                self.line(&format!("{el} = load ptr, ptr {slot}"));
+                let nb = self.str_box(field.as_bytes());
+                let v = self.expr(value)?;
+                self.line(&format!("call ptr @zaprt_ui_set(ptr {el}, ptr {nb}, ptr {v})"));
+                self.line(&format!("call void @zap_release(ptr {el})"));
+                self.line(&format!("call void @zap_release(ptr {nb})"));
+                Ok(())
+            }
             Stmt::Expr(e) => {
                 let v = self.expr(e)?;
                 self.line(&format!("call void @zap_release(ptr {v})"));
@@ -2542,11 +2791,145 @@ impl Gen {
     }
 }
 
+/* ---------- free-variable analysis for callback capture ---------- */
+
+/// Free identifiers of a callback body: names read or written that the
+/// body does not bind itself. Nested callbacks are walked with their own
+/// bound set — a grandparent capture is free at every level, so the
+/// cell-address env composes.
+fn collect_free(body: &[Stmt], bound: &mut Vec<String>, free: &mut Vec<String>) {
+    for s in body {
+        collect_free_stmt(s, bound, free);
+    }
+}
+
+fn collect_free_stmts(body: &[Stmt], bound: &mut Vec<String>, free: &mut Vec<String>) {
+    collect_free(body, bound, free);
+}
+
+fn collect_free_stmt(s: &Stmt, bound: &mut Vec<String>, free: &mut Vec<String>) {
+    match s {
+        Stmt::Decl { name, init, .. } => {
+            collect_free_expr(init, bound, free);
+            bound.push(name.clone());
+        }
+        Stmt::DeclTuple { names, init, .. } => {
+            collect_free_expr(init, bound, free);
+            for n in names {
+                bound.push(n.clone());
+            }
+        }
+        Stmt::Reassign { target, value, .. } => {
+            if !bound.contains(target) && !free.contains(target) {
+                free.push(target.clone());
+            }
+            if let Some(v) = value {
+                collect_free_expr(v, bound, free);
+            }
+        }
+        Stmt::ReassignField { obj, value, .. } => {
+            if !bound.contains(obj) && !free.contains(obj) {
+                free.push(obj.clone());
+            }
+            collect_free_expr(value, bound, free);
+        }
+        Stmt::Expr(e) => collect_free_expr(e, bound, free),
+        Stmt::If { cond, then_body, else_body, .. } => {
+            collect_free_expr(cond, bound, free);
+            collect_free(then_body, &mut bound.clone(), free);
+            if let Some(eb) = else_body {
+                collect_free(eb, &mut bound.clone(), free);
+            }
+        }
+        Stmt::ForIn { pat, iter, body, .. } => {
+            collect_free_expr(iter, bound, free);
+            let mut b2 = bound.clone();
+            match pat {
+                ForPat::Single(v) => b2.push(v.clone()),
+                ForPat::Tuple(vs) => b2.extend(vs.iter().cloned()),
+            }
+            collect_free(body, &mut b2, free);
+        }
+        Stmt::ForCond { cond, body, .. } => {
+            collect_free_expr(cond, bound, free);
+            collect_free(body, &mut bound.clone(), free);
+        }
+        Stmt::ForInfinite { body, .. } => collect_free(body, &mut bound.clone(), free),
+        Stmt::ForCStyle { init, cond, post, body, .. } => {
+            let mut b2 = bound.clone();
+            collect_free_stmts(init, &mut b2, free);
+            collect_free_expr(cond, &b2, free);
+            collect_free(body, &mut b2.clone(), free);
+            collect_free_stmts(post, &mut b2, free);
+        }
+        Stmt::Return(e) => collect_free_expr(e, bound, free),
+        _ => {}
+    }
+}
+
+fn collect_free_expr(e: &Expr, bound: &[String], free: &mut Vec<String>) {
+    match e {
+        Expr::Ident(n) => {
+            if !bound.contains(n) && !free.contains(n) {
+                free.push(n.clone());
+            }
+        }
+        Expr::Str(parts) => {
+            for p in parts {
+                if let StrPart::Interp(x) = p {
+                    collect_free_expr(x, bound, free);
+                }
+            }
+        }
+        Expr::Tuple(v) | Expr::List(v) => {
+            for x in v {
+                collect_free_expr(x, bound, free);
+            }
+        }
+        Expr::Map(kv) => {
+            for (k, v) in kv {
+                collect_free_expr(k, bound, free);
+                collect_free_expr(v, bound, free);
+            }
+        }
+        Expr::Call { callee, args } => {
+            collect_free_expr(callee, bound, free);
+            for a in args {
+                collect_free_expr(a, bound, free);
+            }
+        }
+        Expr::Field { obj, .. } => collect_free_expr(obj, bound, free),
+        Expr::Unary { expr, .. } => collect_free_expr(expr, bound, free),
+        Expr::Binary { l, r, .. } => {
+            collect_free_expr(l, bound, free);
+            collect_free_expr(r, bound, free);
+        }
+        Expr::Cast { expr, .. } => collect_free_expr(expr, bound, free),
+        Expr::CountOf(inner) => collect_free_expr(inner, bound, free),
+        Expr::Callback { call, body } => {
+            collect_free_expr(call, bound, free);
+            collect_free(body, &mut bound.to_vec(), free);
+        }
+        _ => {}
+    }
+}
+
 /// Compile a project to a native executable (SPEC §18.1): reachable Zappr
 /// functions lower to LLVM IR, llvm-sys parses + verifies the module and
-/// emits a native object through the target machine, and the system clang
-/// links it. Nothing external at run time but libc.
-pub fn compile(p: &Project, release: bool, out: &Path) -> Result<(), String> {
+/// emits a native object through the target machine, and the platform
+/// linker links it against the runtime archive. Nothing external at run
+/// time but libc.
+pub fn compile(p: &Project, release: bool, out: &Path, target: &str) -> Result<(), String> {
+    let (triple, dl) = match target {
+        "windows" | "windows-x86_64" => (
+            "x86_64-w64-windows-gnu",
+            "e-m:w-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+        ),
+        _ => (
+            "x86_64-unknown-linux-gnu",
+            "e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128",
+        ),
+    };
     // §12: only code reachable from main.main enters the binary
     let graph = crate::callcollector::CallGraph::build(
         p.modules.iter().map(|(m, _, prog)| (m.as_str(), prog)),
@@ -2571,6 +2954,8 @@ pub fn compile(p: &Project, release: bool, out: &Path) -> Result<(), String> {
     }
 
     let mut g = Gen::new(fns, multi);
+    g.efficient = p.config.efficient_redraw;
+    g.frame_ms = crate::config::frame_ms_of(&p.config.frame_rate);
 
     // top-level consts (literal inits only) become LLVM globals, initialized
     // at the top of @zap_main
@@ -2622,8 +3007,8 @@ pub fn compile(p: &Project, release: bool, out: &Path) -> Result<(), String> {
     }
 
     let mut ir = String::new();
-    ir.push_str("target triple = \"x86_64-unknown-linux-gnu\"\n");
-    ir.push_str("target datalayout = \"e-m:e-p270:32:32-p271:32:32-p272:64:64-i64:64-i128:128-f80:128-n8:16:32:64-S128\"\n\n");
+    ir.push_str(&format!("target triple = \"{triple}\"\n"));
+    ir.push_str(&format!("target datalayout = \"{dl}\"\n\n"));
     ir.push_str(RUNTIME_LL);
     ir.push('\n');
     for c in &g.consts { ir.push_str(c); ir.push('\n'); }
@@ -2638,21 +3023,10 @@ pub fn compile(p: &Project, release: bool, out: &Path) -> Result<(), String> {
 
     let stem = out.file_name().map(|s| s.to_string_lossy().into_owned()).unwrap_or_default();
     let obj = std::env::temp_dir().join(format!("zap-{}-{stem}.o", std::process::id()));
-    emit_object(&ir, &obj, release)?;
+    emit_object(&ir, &obj, triple, release)?;
 
-    let status = std::process::Command::new("clang")
-        .arg(&obj)
-        .arg("-o").arg(out)
-        .arg("-lm")
-        .output()
-        .map_err(|e| format!("LLVM backend: cannot run clang linker: {e}"))?;
+    crate::codegen::link_artifact(&obj, out, target)?;
     let _ = std::fs::remove_file(&obj);
-    if !status.status.success() {
-        return Err(format!(
-            "LLVM backend: link failed:\n{}",
-            String::from_utf8_lossy(&status.stderr)
-        ));
-    }
     #[cfg(unix)]
     {
         use std::os::unix::fs::PermissionsExt;
@@ -2662,7 +3036,7 @@ pub fn compile(p: &Project, release: bool, out: &Path) -> Result<(), String> {
 }
 
 /// Parse textual IR, verify it, and emit a native object file.
-fn emit_object(ir: &str, obj: &Path, release: bool) -> Result<(), String> {
+fn emit_object(ir: &str, obj: &Path, triple: &str, release: bool) -> Result<(), String> {
     use std::ffi::{CStr, CString};
     use llvm_sys::analysis::{LLVMVerifyModule, LLVMVerifierFailureAction};
     use llvm_sys::core::{
@@ -2672,7 +3046,7 @@ fn emit_object(ir: &str, obj: &Path, release: bool) -> Result<(), String> {
     use llvm_sys::ir_reader::LLVMParseIRInContext2;
     use llvm_sys::target_machine::{
         LLVMCodeGenFileType, LLVMCodeGenOptLevel, LLVMCodeModel, LLVMCreateTargetMachine,
-        LLVMDisposeTargetMachine, LLVMGetDefaultTargetTriple, LLVMGetTargetFromTriple,
+        LLVMDisposeTargetMachine, LLVMGetTargetFromTriple,
         LLVMRelocMode, LLVMTargetMachineEmitToFile,
     };
     use llvm_sys::target::{
@@ -2719,10 +3093,12 @@ fn emit_object(ir: &str, obj: &Path, release: bool) -> Result<(), String> {
             return Err("LLVM backend: internal error — generated IR fails verification".into());
         }
 
-        let triple = LLVMGetDefaultTargetTriple();
+        let ctriple = CString::new(triple)
+            .map_err(|_| "LLVM backend: internal error (NUL in triple)".to_string())?;
+        let triple_p = ctriple.as_ptr();
         let mut target = std::ptr::null_mut();
         let mut terr: *mut std::os::raw::c_char = std::ptr::null_mut();
-        if LLVMGetTargetFromTriple(triple, &mut target, &mut terr) != 0 {
+        if LLVMGetTargetFromTriple(triple_p, &mut target, &mut terr) != 0 {
             let msg = if terr.is_null() {
                 "unknown target".to_string()
             } else {
@@ -2741,13 +3117,13 @@ fn emit_object(ir: &str, obj: &Path, release: bool) -> Result<(), String> {
             LLVMCodeGenOptLevel::LLVMCodeGenLevelNone
         };
         let tm = LLVMCreateTargetMachine(
-            target, triple, cpu.as_ptr(), feats.as_ptr(), opt,
+            target, triple_p, cpu.as_ptr(), feats.as_ptr(), opt,
             LLVMRelocMode::LLVMRelocPIC, LLVMCodeModel::LLVMCodeModelDefault,
         );
         if tm.is_null() {
             LLVMDisposeModule(module);
             LLVMContextDispose(ctx);
-            return Err("LLVM backend: cannot create target machine for x86_64-unknown-linux-gnu".into());
+            return Err(format!("LLVM backend: cannot create target machine for {triple}"));
         }
         let oname = CString::new(
             obj.to_str()
