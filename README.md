@@ -83,7 +83,8 @@ A name is declared exactly once, ever, in its scope tree. Redeclaration — incl
 |------|---------|-------------------|
 | `int` | arbitrary precision, grows by value on the fly — never overflows, never wraps | `i8` `i16` `i32` `i64` `u8` `u16` `u32` `u64` |
 | `float` | grows precision on the fly | `f32` `f64` |
-| `str` | owning, growable, refcounted; auto-picks UTF-8/16/32 per value, smallest wins | `&str` borrowed slice; `str8`/`str16`/`str32` pin an encoding |
+| `str` | owning, growable, refcounted; auto-picks UTF-8/16/32 per value, smallest wins | `str8`/`str16`/`str32` pin an encoding |
+| `&str` | — | borrowed slice for zero-copy reads |
 
 Mixing coerces toward the bigger side (`int + i32` just works); real narrowing is an explicit `as u8` cast. Tuples are unlimited in arity and are the composition primitive: parameter lists, returns, type-argument lists and optionals are all tuples.
 
