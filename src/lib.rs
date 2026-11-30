@@ -604,6 +604,7 @@ mod win32;
 
 /// C-ABI runtime for natively compiled artifacts (§16, §18.1)
 pub mod zaprt;
+pub mod zaprt_ext;
 
 // bridge fns used by the platform backend — operate on the shared Gui type
 fn layout_paint(g: &mut Gui, root: *mut ZUiC, t: &dyn TextOut) {

@@ -99,6 +99,15 @@ fn build_cache_key(p: &Project, target: &str, release: bool) -> u64 {
     if let Ok(exe) = std::env::current_exe() {
         if let Ok(b) = std::fs::read(&exe) { b.hash(&mut h); }
     }
+    // the runtime archive is linked into the artifact but lives in the lib
+    // crate — the exe hash above does not cover zaprt/zaprt_ext changes, so
+    // hash the runtime sources directly
+    let manifest = env!("CARGO_MANIFEST_DIR");
+    for f in ["src/zaprt.rs", "src/zaprt_ext.rs"] {
+        if let Ok(b) = std::fs::read(std::path::Path::new(manifest).join(f)) {
+            b.hash(&mut h);
+        }
+    }
     h.finish()
 }
 
@@ -174,7 +183,28 @@ fn runtime_archive(target: &str) -> Result<std::path::PathBuf, String> {
         tdir.join("release").join("libzapgui.a")
     };
     if a.exists() {
-        return Ok(a);
+        // rebuild when any runtime source is newer than the archive —
+        // zaprt/zaprt_ext changes must reach already-cached builds
+        let stale = std::fs::read_dir(std::path::Path::new(manifest).join("src"))
+            .map(|rd| {
+                let am = std::fs::metadata(&a).and_then(|m| m.modified()).ok();
+                rd.filter_map(|e| e.ok())
+                    .filter(|e| e.path().extension().map(|x| x == "rs").unwrap_or(false))
+                    .any(|e| {
+                        am.map(|t| {
+                            e.path()
+                                .metadata()
+                                .and_then(|m| m.modified())
+                                .map(|mt| mt > t)
+                                .unwrap_or(false)
+                        })
+                        .unwrap_or(false)
+                    })
+            })
+            .unwrap_or(false);
+        if !stale {
+            return Ok(a);
+        }
     }
     let mut cmd = std::process::Command::new("cargo");
     cmd.current_dir(manifest)

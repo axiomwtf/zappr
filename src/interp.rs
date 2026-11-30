@@ -3659,7 +3659,7 @@ fn fuse_name(parts: &[String]) -> String {    let mut out = String::new();
     out
 }
 
-fn run_shell(cmd: &str) -> Result<ShellOut, String> {
+pub(crate) fn run_shell(cmd: &str) -> Result<ShellOut, String> {
     // call flattening (§20): simple commands exec directly, no /bin/sh
     const META: &[char] = &[
         '|', '&', ';', '<', '>', '`', '$', '(', ')', '{', '}', '*', '?', '[', ']', '\'', '"',
@@ -3692,10 +3692,10 @@ fn run_shell(cmd: &str) -> Result<ShellOut, String> {
 
 /// `shell.run` result: exact stdout bytes, stderr text, exit code.
 /// Nonzero exits are data, not errors — only a failed spawn is Err.
-struct ShellOut {
-    stdout: String,
-    stderr: String,
-    code: i32,
+pub(crate) struct ShellOut {
+    pub(crate) stdout: String,
+    pub(crate) stderr: String,
+    pub(crate) code: i32,
 }
 
 fn now_iso() -> String {
@@ -3802,7 +3802,7 @@ fn os_name_value(s: &std::ffi::OsStr) -> Value {
 
 // ---------- minimal JSON (for json.parse/stringify) ----------
 
-fn json_parse_min(s: &str) -> Value {
+pub(crate) fn json_parse_min(s: &str) -> Value {
     let mut p = JsonP { b: s.as_bytes(), i: 0 };
     p.ws();
     p.value()
@@ -3907,7 +3907,7 @@ impl<'a> JsonP<'a> {
     }
 }
 
-fn json_stringify(v: &Value) -> String {
+pub(crate) fn json_stringify(v: &Value) -> String {
     match v {
         Value::Str(s) => format!("\"{}\"", s.lock().unwrap().replace('"', "\\\"")),
         Value::Str16(_) | Value::Str32(_) | Value::StrSlice { .. } => {

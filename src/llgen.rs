@@ -56,6 +56,37 @@ declare ptr @zaprt_ui_set(ptr %el, ptr %name, ptr %val)
 declare ptr @zaprt_ui_get(ptr %el, ptr %name)
 declare ptr @zaprt_ui_on(ptr %el, ptr %event, ptr %fnptr, ptr %env)
 declare ptr @zaprt_ui_run(ptr %el, i64 %efficient, i64 %frame_ms)
+; ---- spec-parity surface (§7-§14): implemented once in zaprt_ext ----
+declare ptr @zaprt_str_lit(ptr, i64)
+declare ptr @zaprt_str_cat(ptr, ptr)
+declare ptr @zaprt_str_of(ptr)
+declare ptr @zaprt_typeof(ptr)
+declare ptr @zaprt_len(ptr)
+declare ptr @zaprt_add(ptr, ptr)
+declare ptr @zaprt_sub(ptr, ptr)
+declare ptr @zaprt_mul(ptr, ptr)
+declare ptr @zaprt_div(ptr, ptr)
+declare ptr @zaprt_mod(ptr, ptr)
+declare ptr @zaprt_eq(ptr, ptr)
+declare ptr @zaprt_ne(ptr, ptr)
+declare ptr @zaprt_lt(ptr, ptr)
+declare ptr @zaprt_gt(ptr, ptr)
+declare ptr @zaprt_le(ptr, ptr)
+declare ptr @zaprt_ge(ptr, ptr)
+declare ptr @zaprt_neg(ptr)
+declare ptr @zaprt_not(ptr)
+declare ptr @zaprt_conv(ptr, ptr)
+declare ptr @zaprt_cast(ptr, ptr)
+declare ptr @zaprt_field(ptr, ptr)
+declare ptr @zaprt_mcall(ptr, ptr, i64, ptr)
+declare ptr @zaprt_call(ptr, ptr, i64, ptr)
+declare ptr @zaprt_gcall(ptr, i64, ptr)
+declare ptr @zaprt_fntype(ptr, ptr)
+declare i64 @zaprt_iter_len(ptr)
+declare ptr @zaprt_iter_get(ptr, i64)
+declare ptr @zaprt_args_record(i64)
+declare void @zaprt_args_init(i32, ptr)
+declare void @zaprt_read_into(ptr)
 
 @.m_ovf   = private constant [28 x i8] c"zap: int overflow (bigints)\00"
 @.m_type  = private constant [18 x i8] c"zap: type error: \00"
@@ -185,6 +216,10 @@ define internal i1 @zap_truthy(ptr %v) {
     i64 2, label %f2
     i64 3, label %b3
     i64 4, label %s4
+    i64 10, label %s4
+    i64 11, label %s4
+    i64 12, label %f0
+    i64 13, label %f0
     i64 5, label %c5
     i64 6, label %c5
     i64 7, label %c5
@@ -249,6 +284,10 @@ dofree:
   %t = call i64 @zap_tag(ptr %v)
   switch i64 %t, label %plain [
     i64 4, label %freestr
+    i64 10, label %freestr
+    i64 11, label %freestr
+    i64 13, label %freestr
+    i64 12, label %freeerr
     i64 5, label %freelist
     i64 6, label %freemap
     i64 7, label %freelist
@@ -258,6 +297,19 @@ freestr:
   %ai = load i64, ptr %ap
   %data = inttoptr i64 %ai to ptr
   call void @free(ptr %data)
+  br label %plain
+freeerr:
+  ; err payload: malloc'd {msg, origin} box pair
+  %ep = getelementptr {i64, i64, i64, i64}, ptr %v, i64 0, i32 2
+  %ei = load i64, ptr %ep
+  %epa = inttoptr i64 %ei to ptr
+  %ek = getelementptr {ptr, ptr}, ptr %epa, i64 0, i32 0
+  %ekv = load ptr, ptr %ek
+  call void @zap_release(ptr %ekv)
+  %ev = getelementptr {ptr, ptr}, ptr %epa, i64 0, i32 1
+  %evv = load ptr, ptr %ev
+  call void @zap_release(ptr %evv)
+  call void @free(ptr %epa)
   br label %plain
 freemap:
   ; maps store {ptr k, ptr v} pairs (16 bytes each) — release each
@@ -1660,6 +1712,7 @@ bad:
 
 define i32 @main(i32 %argc, ptr %argv) {
 entry:
+  call void @zaprt_args_init(i32 %argc, ptr %argv)
   %r = call i64 @zap_main()
   %c = trunc i64 %r to i32
   ret i32 %c
@@ -1754,6 +1807,11 @@ impl Gen {
 
     fn declare(&mut self, name: &str, valreg: &str) {
         let r = self.alloca("ptr");
+        // decl sites can be unreachable (inside a skipped loop/if body) while
+        // the epilogue still releases every slot — pre-fill with immortal
+        // nothing so an unexecuted decl releases a valid box
+        self.allocas
+            .push(format!("  store ptr @zap_nothing, ptr {r}\n"));
         self.slots.push(r.clone());
         self.line(&format!("store ptr {valreg}, ptr {r}"));
         self.scopes.last_mut().unwrap().insert(name.to_string(), r);
@@ -1779,7 +1837,7 @@ impl Gen {
     fn str_box(&mut self, bytes: &[u8]) -> String {
         let (g, len) = self.str_const(bytes);
         let r = self.tmp();
-        self.line(&format!("{r} = call ptr @zap_new_str(ptr {g}, i64 {len})"));
+        self.line(&format!("{r} = call ptr @zaprt_str_lit(ptr {g}, i64 {len})"));
         r
     }
 
@@ -1811,7 +1869,7 @@ impl Gen {
                                 None => nb,
                                 Some(c) => {
                                     let r = self.tmp();
-                                    self.line(&format!("{r} = call ptr @zap_str_cat(ptr {c}, ptr {nb})"));
+                                    self.line(&format!("{r} = call ptr @zaprt_str_cat(ptr {c}, ptr {nb})"));
                                     r
                                 }
                             });
@@ -1819,12 +1877,12 @@ impl Gen {
                         StrPart::Interp(x) => {
                             let v = self.expr(x)?;
                             let sb = self.tmp();
-                            self.line(&format!("{sb} = call ptr @zap_str_of(ptr {v})"));
+                            self.line(&format!("{sb} = call ptr @zaprt_str_of(ptr {v})"));
                             cur = Some(match cur {
                                 None => sb,
                                 Some(c) => {
                                     let r = self.tmp();
-                                    self.line(&format!("{r} = call ptr @zap_str_cat(ptr {c}, ptr {sb})"));
+                                    self.line(&format!("{r} = call ptr @zaprt_str_cat(ptr {c}, ptr {sb})"));
                                     r
                                 }
                             });
@@ -1907,22 +1965,20 @@ impl Gen {
             Expr::Field { obj, name } => self.field_expr(obj, name),
             Expr::Unary { op, expr } => {
                 let v = self.expr(expr)?;
-                let f = match op { UnOp::Neg => "zap_neg", UnOp::Not => "zap_not" };
+                let f = match op { UnOp::Neg => "zaprt_neg", UnOp::Not => "zaprt_not" };
                 let r = self.tmp();
                 self.line(&format!("{r} = call ptr @{f}(ptr {v})"));
+                self.line(&format!("call void @zap_release(ptr {v})"));
                 Ok(r)
             }
             Expr::Binary { op, l, r } => self.binary(*op, l, r),
             Expr::Cast { expr, ty } => {
                 let v = self.expr(expr)?;
-                let f = match ty {
-                    TypeExpr::Named(n) if n == "int" => "zap_to_int",
-                    TypeExpr::Named(n) if n == "float" => "zap_to_float",
-                    TypeExpr::Named(n) if n == "str" => "zap_to_str",
-                    _ => return Err("LLVM backend: this cast is not supported yet in native builds".into()),
-                };
+                let d = self.str_box(type_desc(ty).as_bytes());
                 let r = self.tmp();
-                self.line(&format!("{r} = call ptr @{f}(ptr {v})"));
+                self.line(&format!("{r} = call ptr @zaprt_cast(ptr {v}, ptr {d})"));
+                self.line(&format!("call void @zap_release(ptr {v})"));
+                self.line(&format!("call void @zap_release(ptr {d})"));
                 Ok(r)
             }
             Expr::CountOf(inner) => self.expr(inner),
@@ -1944,6 +2000,13 @@ impl Gen {
             let lr = self.lbl(if is_and { "and.rhs" } else { "or.rhs" });
             let ls = self.lbl(if is_and { "and.short" } else { "or.short" });
             let lm = self.lbl("bool.merge");
+            // result goes through a slot, not a phi: the rhs may itself
+            // contain control flow (nested &&/||), so the merge's real
+            // predecessor is not statically known
+            let rs = self.alloca("ptr");
+            self.allocas
+                .push(format!("  store ptr @zap_nothing, ptr {rs}\n"));
+            self.slots.push(rs.clone());
             // and: lhs true → evaluate rhs, false → short false
             // or:  lhs true → short true,  false → evaluate rhs
             if is_and {
@@ -1952,6 +2015,8 @@ impl Gen {
                 self.term_line(&format!("br i1 {lt}, label %{ls}, label %{lr}"));
             }
             self.label(&ls);
+            let shortv = if is_and { "@zap_false" } else { "@zap_true" };
+            self.line(&format!("store ptr {shortv}, ptr {rs}"));
             self.term_line(&format!("br label %{lm}"));
             self.label(&lr);
             let rv = self.expr(r)?;
@@ -1960,31 +2025,34 @@ impl Gen {
             self.line(&format!("call void @zap_release(ptr {rv})"));
             let sel = self.tmp();
             self.line(&format!("{sel} = select i1 {rt}, ptr @zap_true, ptr @zap_false"));
+            self.line(&format!("store ptr {sel}, ptr {rs}"));
             self.term_line(&format!("br label %{lm}"));
             self.label(&lm);
-            let shortv = if is_and { "@zap_false" } else { "@zap_true" };
             let res = self.tmp();
-            self.out.push_str(&format!("  {res} = phi ptr [ {shortv}, %{ls} ], [ {sel}, %{lr} ]\n"));
+            self.line(&format!("{res} = load ptr, ptr {rs}"));
+            self.line(&format!("call void @zap_retain(ptr {res})"));
             return Ok(res);
         }
         let lv = self.expr(l)?;
         let rv = self.expr(r)?;
         let f = match op {
-            BinOp::Add => "zap_add",
-            BinOp::Sub => "zap_sub",
-            BinOp::Mul => "zap_mul",
-            BinOp::Div => "zap_div",
-            BinOp::Mod => "zap_mod",
-            BinOp::Eq => "zap_eq",
-            BinOp::Ne => "zap_ne",
-            BinOp::Lt => "zap_lt",
-            BinOp::Gt => "zap_gt",
-            BinOp::Le => "zap_le",
-            BinOp::Ge => "zap_ge",
+            BinOp::Add => "zaprt_add",
+            BinOp::Sub => "zaprt_sub",
+            BinOp::Mul => "zaprt_mul",
+            BinOp::Div => "zaprt_div",
+            BinOp::Mod => "zaprt_mod",
+            BinOp::Eq => "zaprt_eq",
+            BinOp::Ne => "zaprt_ne",
+            BinOp::Lt => "zaprt_lt",
+            BinOp::Gt => "zaprt_gt",
+            BinOp::Le => "zaprt_le",
+            BinOp::Ge => "zaprt_ge",
             BinOp::And | BinOp::Or => unreachable!(),
         };
         let res = self.tmp();
         self.line(&format!("{res} = call ptr @{f}(ptr {lv}, ptr {rv})"));
+        self.line(&format!("call void @zap_release(ptr {lv})"));
+        self.line(&format!("call void @zap_release(ptr {rv})"));
         Ok(res)
     }
 
@@ -1993,7 +2061,7 @@ impl Gen {
         if name == "len" {
             let ov = self.expr(obj)?;
             let r = self.tmp();
-            self.line(&format!("{r} = call ptr @zap_len(ptr {ov})"));
+            self.line(&format!("{r} = call ptr @zaprt_len(ptr {ov})"));
             self.line(&format!("call void @zap_release(ptr {ov})"));
             return Ok(r);
         }
@@ -2009,12 +2077,11 @@ impl Gen {
             self.line(&format!("call void @zap_release(ptr {ov})"));
             return Ok(r);
         }
-        // element property read (label.text etc., §16.1) — the runtime
-        // validates the tag and panics on non-UI objects
+        // map.key / err.msg / ui props — zaprt_field dispatches on tag
         let ov = self.expr(obj)?;
         let nb = self.str_box(name.as_bytes());
         let r = self.tmp();
-        self.line(&format!("{r} = call ptr @zaprt_ui_get(ptr {ov}, ptr {nb})"));
+        self.line(&format!("{r} = call ptr @zaprt_field(ptr {ov}, ptr {nb})"));
         self.line(&format!("call void @zap_release(ptr {ov})"));
         self.line(&format!("call void @zap_release(ptr {nb})"));
         Ok(r)
@@ -2029,32 +2096,43 @@ impl Gen {
                 if ns == "ui" {
                     return self.ui_call(name, args);
                 }
+                // namespaced builtin only for names that exist — `args.at(i)`
+                // on a user `args` list is a method call, not a builtin (§9.4)
+                if NS_BUILTINS.contains(&ns.as_str())
+                    && BUILTIN_FULL.contains(&format!("{ns}.{name}").as_str())
+                {
+                    let nsb = self.str_box(ns.as_bytes());
+                    let nb = self.str_box(name.as_bytes());
+                    let mut regs = Vec::new();
+                    for a in args { regs.push(self.expr(a)?); }
+                    let argv = self.build_argv(&regs);
+                    let r = self.tmp();
+                    self.line(&format!(
+                        "{r} = call ptr @zaprt_call(ptr {nsb}, ptr {nb}, i64 {}, ptr {argv})",
+                        regs.len()
+                    ));
+                    self.line(&format!("call void @zap_release(ptr {nsb})"));
+                    self.line(&format!("call void @zap_release(ptr {nb})"));
+                    for g in &regs { self.line(&format!("call void @zap_release(ptr {g})")); }
+                    return Ok(r);
+                }
             }
             return self.method_call(obj, name, args);
         }
         if let Expr::Ident(name) = callee {
-            match name.as_str() {
-                "len" | "str" | "int" | "float" | "typeof" | "exit" => {
-                    if args.len() != 1 {
-                        return Err(format!("LLVM backend: {name}() takes exactly 1 argument"));
-                    }
-                    let v = self.expr(&args[0])?;
-                    let f = match name.as_str() {
-                        "len" => "zap_len",
-                        "str" => "zap_to_str",
-                        "int" => "zap_to_int",
-                        "float" => "zap_to_float",
-                        "typeof" => "zap_typeof",
-                        _ => "zap_exit",
-                    };
-                    let r = self.tmp();
-                    self.line(&format!("{r} = call ptr @{f}(ptr {v})"));
-                    if name == "len" || name == "typeof" {
-                        self.line(&format!("call void @zap_release(ptr {v})"));
-                    }
-                    return Ok(r);
-                }
-                _ => {}
+            if GCALL_BUILTINS.contains(&name.as_str()) {
+                let nb = self.str_box(name.as_bytes());
+                let mut regs = Vec::new();
+                for a in args { regs.push(self.expr(a)?); }
+                let argv = self.build_argv(&regs);
+                let r = self.tmp();
+                self.line(&format!(
+                    "{r} = call ptr @zaprt_gcall(ptr {nb}, i64 {}, ptr {argv})",
+                    regs.len()
+                ));
+                self.line(&format!("call void @zap_release(ptr {nb})"));
+                for g in &regs { self.line(&format!("call void @zap_release(ptr {g})")); }
+                return Ok(r);
             }
             let mut q = format!("{}.{}", self.module, name);
             if !self.fns.contains_key(&q) && self.module != "main" {
@@ -2294,7 +2372,7 @@ impl Gen {
         for a in args {
             let v = self.expr(a)?;
             let s = self.tmp();
-            self.line(&format!("{s} = call ptr @zap_str_of(ptr {v})"));
+            self.line(&format!("{s} = call ptr @zaprt_str_of(ptr {v})"));
             match &acc {
                 Some(c) => {
                     let c2 = c.clone();
@@ -2344,72 +2422,38 @@ impl Gen {
                 return Ok(r);
             }
         }
-        let ov = self.expr(obj)?;
-        match name {
-            "len" => {
-                if !args.is_empty() {
-                    return Err("LLVM backend: len() takes no arguments".into());
-                }
-                let r = self.tmp();
-                self.line(&format!("{r} = call ptr @zap_len(ptr {ov})"));
-                self.line(&format!("call void @zap_release(ptr {ov})"));
-                Ok(r)
+        // `.fnType(T)` — the type argument is syntax, not a value: lower
+        // it to a descriptor string without evaluating it as an expr
+        if name == "fnType" {
+            if args.len() != 1 {
+                return Err("LLVM backend: fnType() takes exactly 1 argument".into());
             }
-            "at" | "get" => {
-                if args.len() != 1 {
-                    return Err("LLVM backend: at()/get() take exactly 1 argument".into());
-                }
-                let av = self.expr(&args[0])?;
-                let r = self.coll_dispatch(&ov, &av, "zap_list_get", "zap_map_get");
-                self.line(&format!("call void @zap_release(ptr {ov})"));
-                Ok(r)
-            }
-            "set" => {
-                if args.len() != 2 {
-                    return Err("LLVM backend: set() takes exactly 2 arguments".into());
-                }
-                let a0 = self.expr(&args[0])?;
-                let a1 = self.expr(&args[1])?;
-                let t = self.tmp();
-                self.line(&format!("{t} = call i64 @zap_tag(ptr {ov})"));
-                let c = self.tmp();
-                self.line(&format!("{c} = icmp eq i64 {t}, 6"));
-                let lm = self.lbl("is.map");
-                let ll = self.lbl("is.list");
-                let lf = self.lbl("coll.fin");
-                self.term_line(&format!("br i1 {c}, label %{lm}, label %{ll}"));
-                self.label(&lm);
-                self.line(&format!("call ptr @zap_map_set(ptr {ov}, ptr {a0}, ptr {a1})"));
-                self.term_line(&format!("br label %{lf}"));
-                self.label(&ll);
-                self.line(&format!("call ptr @zap_list_set(ptr {ov}, ptr {a0}, ptr {a1})"));
-                self.term_line(&format!("br label %{lf}"));
-                self.label(&lf);
-                Ok(ov)
-            }
-            "push" => {
-                if args.len() != 1 {
-                    return Err("LLVM backend: push() takes exactly 1 argument".into());
-                }
-                let av = self.expr(&args[0])?;
-                self.line(&format!("call ptr @zap_list_add(ptr {ov}, ptr {av})"));
-                self.line(&format!("call void @zap_release(ptr {ov})"));
-                Ok("@zap_nothing".to_string())
-            }
-            "upper" => {
-                let r = self.tmp();
-                self.line(&format!("{r} = call ptr @zap_str_upper(ptr {ov})"));
-                self.line(&format!("call void @zap_release(ptr {ov})"));
-                Ok(r)
-            }
-            "lower" => {
-                let r = self.tmp();
-                self.line(&format!("{r} = call ptr @zap_str_lower(ptr {ov})"));
-                self.line(&format!("call void @zap_release(ptr {ov})"));
-                Ok(r)
-            }
-            _ => Err(format!("LLVM backend: method '{name}' is not supported yet in native builds")),
+            let d = match expr_type_desc(&args[0]) {
+                Some(d) => d,
+                None => return Err("LLVM backend: fnType argument must be a type".into()),
+            };
+            let ov = self.expr(obj)?;
+            let db = self.str_box(d.as_bytes());
+            let r = self.tmp();
+            self.line(&format!("{r} = call ptr @zaprt_fntype(ptr {ov}, ptr {db})"));
+            self.line(&format!("call void @zap_release(ptr {ov})"));
+            self.line(&format!("call void @zap_release(ptr {db})"));
+            return Ok(r);
         }
+        let ov = self.expr(obj)?;
+        let mut regs = Vec::new();
+        for a in args { regs.push(self.expr(a)?); }
+        let nb = self.str_box(name.as_bytes());
+        let argv = self.build_argv(&regs);
+        let r = self.tmp();
+        self.line(&format!(
+            "{r} = call ptr @zaprt_mcall(ptr {ov}, ptr {nb}, i64 {}, ptr {argv})",
+            regs.len()
+        ));
+        self.line(&format!("call void @zap_release(ptr {ov})"));
+        self.line(&format!("call void @zap_release(ptr {nb})"));
+        for g in &regs { self.line(&format!("call void @zap_release(ptr {g})")); }
+        Ok(r)
     }
 
     fn coll_dispatch(&mut self, obj: &str, arg: &str, listf: &str, mapf: &str) -> String {
@@ -2433,6 +2477,21 @@ impl Gen {
         let res = self.tmp();
         self.out.push_str(&format!("  {res} = phi ptr [ {rm}, %{lm} ], [ {rl}, %{ll} ]\n"));
         res
+    }
+
+    /// Pack evaluated arg regs into a malloc'd ptr array for zaprt_* calls.
+    fn build_argv(&mut self, regs: &[String]) -> String {
+        if regs.is_empty() {
+            return "null".to_string();
+        }
+        let sz = self.tmp();
+        self.line(&format!("{sz} = call ptr @malloc(i64 {})", regs.len() * 8));
+        for (i, r) in regs.iter().enumerate() {
+            let gp = self.tmp();
+            self.line(&format!("{gp} = getelementptr ptr, ptr {sz}, i64 {i}"));
+            self.line(&format!("store ptr {r}, ptr {gp}"));
+        }
+        sz
     }
 
     /* ---------- statements ---------- */
@@ -2463,8 +2522,16 @@ impl Gen {
                 Ok(())
             }
             Stmt::Reassign { target, op, value, .. } => {
-                let r = self.slot(target)
-                    .ok_or_else(|| format!("LLVM backend: undefined variable '{target}'"))?;
+                // locals first, then module-level `!name` globals
+                let gq = format!("{}.{}", self.module, target);
+                let r = match self.slot(target) {
+                    Some(sl) => sl,
+                    None => self
+                        .globals
+                        .get(&gq)
+                        .cloned()
+                        .ok_or_else(|| format!("LLVM backend: undefined variable '{target}'"))?,
+                };
                 let old = self.tmp();
                 self.line(&format!("{old} = load ptr, ptr {r}"));
                 match op {
@@ -2500,18 +2567,40 @@ impl Gen {
                 Ok(())
             }
             Stmt::Expr(e) => {
+                // `readInto(x)` writes the parsed stdin token into x's slot
+                if let Expr::Call { callee, args } = e {
+                    if let Expr::Ident(n) = callee.as_ref() {
+                        if n == "readInto" && args.len() == 1 {
+                            if let Expr::Ident(vn) = &args[0] {
+                                let slot = self.slot(vn)
+                                    .ok_or_else(|| format!("LLVM backend: readInto({vn}) needs a declared variable"))?;
+                                self.line(&format!("call void @zaprt_read_into(ptr {slot})"));
+                                return Ok(());
+                            }
+                        }
+                    }
+                }
                 let v = self.expr(e)?;
                 self.line(&format!("call void @zap_release(ptr {v})"));
                 Ok(())
             }
             Stmt::If { cond, bind, then_body, else_body, else_bind, line } => {
-                if bind.is_some() || else_bind.is_some() {
-                    return Err(format!("LLVM backend: `as` bindings on if are not supported yet in native builds (line {line})"));
-                }
                 let c = self.expr(cond)?;
                 let tb = self.tmp();
                 self.line(&format!("{tb} = call i1 @zap_truthy(ptr {c})"));
-                self.line(&format!("call void @zap_release(ptr {c})"));
+                // `as` bindings (§8.2): keep the condition value alive in a
+                // slot released at fn end; each branch binds a retained copy
+                let cs = if bind.is_some() || else_bind.is_some() {
+                    let s = self.alloca("ptr");
+                    self.allocas
+                        .push(format!("  store ptr @zap_nothing, ptr {s}\n"));
+                    self.slots.push(s.clone());
+                    self.line(&format!("store ptr {c}, ptr {s}"));
+                    Some(s)
+                } else {
+                    self.line(&format!("call void @zap_release(ptr {c})"));
+                    None
+                };
                 let lt = self.lbl("if.then");
                 let le = self.lbl("if.else");
                 let lm = self.lbl("if.end");
@@ -2521,12 +2610,24 @@ impl Gen {
                 }
                 self.label(&lt);
                 self.push_scope();
+                if let (Some(b), Some(s)) = (bind, &cs) {
+                    let lv = self.tmp();
+                    self.line(&format!("{lv} = load ptr, ptr {s}"));
+                    self.line(&format!("call void @zap_retain(ptr {lv})"));
+                    self.declare(b, &lv);
+                }
                 self.stmts(then_body)?;
                 self.pop_scope();
                 if !self.term { self.term_line(&format!("br label %{lm}")); }
                 if let Some(eb) = else_body {
                     self.label(&le);
                     self.push_scope();
+                    if let (Some(b), Some(s)) = (else_bind, &cs) {
+                        let lv = self.tmp();
+                        self.line(&format!("{lv} = load ptr, ptr {s}"));
+                        self.line(&format!("call void @zap_retain(ptr {lv})"));
+                        self.declare(b, &lv);
+                    }
                     self.stmts(eb)?;
                     self.pop_scope();
                     if !self.term { self.term_line(&format!("br label %{lm}")); }
@@ -2676,7 +2777,7 @@ impl Gen {
         }
         let coll = self.expr(iter)?;
         let n = self.tmp();
-        self.line(&format!("{n} = call i64 @zap_iter_len(ptr {coll})"));
+        self.line(&format!("{n} = call i64 @zaprt_iter_len(ptr {coll})"));
         let ix = self.alloca("i64");
         self.line(&format!("store i64 0, ptr {ix}"));
         self.term_line(&format!("br label %{lt}"));
@@ -2688,7 +2789,7 @@ impl Gen {
         self.term_line(&format!("br i1 {dn}, label %{lk}, label %{lb}"));
         self.label(&lb);
         let el = self.tmp();
-        self.line(&format!("{el} = call ptr @zap_iter_get(ptr {coll}, i64 {iv})"));
+        self.line(&format!("{el} = call ptr @zaprt_iter_get(ptr {coll}, i64 {iv})"));
         self.push_scope();
         if names.len() == 1 {
             self.declare(&names[0], &el);
@@ -2742,12 +2843,20 @@ impl Gen {
         self.out.push_str("entry:\n");
         self.allocas.push("  %retval = alloca ptr, align 8\n".to_string());
         self.push_scope();
+        let mut has_args_param = false;
         for (i, p) in params.iter().enumerate() {
             if is_main { break; }
+            if p.name == "args" { has_args_param = true; }
             let slot = self.alloca("ptr");
             self.slots.push(slot.clone());
             self.line(&format!("store ptr %p{i}, ptr {slot}"));
             self.scopes.last_mut().unwrap().insert(p.name.clone(), slot);
+        }
+        if !has_args_param {
+            // §9.5: `args` is an ambient record {count, rest} in every fn
+            let ar = self.tmp();
+            self.line(&format!("{ar} = call ptr @zaprt_args_record(i64 {})", params.len()));
+            self.declare("args", &ar);
         }
         if is_main {
             let ginit = self.ginit.clone();
@@ -2788,6 +2897,74 @@ impl Gen {
         }
         self.parts.push(full);
         Ok(())
+    }
+}
+
+/* ---------- builtin name sets + type descriptors ---------- */
+
+/// Bare builtins lowered through zaprt_gcall (§9.4, §14).
+const GCALL_BUILTINS: &[&str] = &[
+    "read", "readDialogue", "assert", "typeof", "len", "str", "str8", "str16",
+    "str32", "int", "float", "Err", "weak", "channel", "exit",
+];
+
+/// Namespaced builtins lowered through zaprt_call (§7.7, §9.4-9.5, §14).
+const NS_BUILTINS: &[&str] = &[
+    "env", "clock", "args", "math", "json", "shell", "file", "nav",
+];
+
+/// The exact `ns.name` forms zaprt_call implements — anything else on a
+/// namespaced-looking call falls through to method dispatch.
+const BUILTIN_FULL: &[&str] = &[
+    "args.list", "args.opts", "args.positional",
+    "clock.now", "clock.nowIso",
+    "env.get", "env.set",
+    "file.append", "file.copy", "file.exists", "file.list", "file.mkdir",
+    "file.read", "file.remove", "file.removeAll", "file.rename", "file.stat",
+    "file.write",
+    "json.parse", "json.stringify",
+    "math.abs", "math.ceil", "math.floor", "math.max", "math.min", "math.sqrt",
+    "nav.go",
+    "shell.run",
+];
+
+/// TypeExpr -> canonical descriptor string for fnType/cast matching.
+fn type_desc(te: &TypeExpr) -> String {
+    match te {
+        TypeExpr::Named(n) => n.clone(),
+        TypeExpr::Null => "nothing".into(),
+        TypeExpr::Ref(n) => n.clone(),
+        TypeExpr::App { name, args } => format!(
+            "{}({})",
+            name,
+            args.iter().map(type_desc).collect::<Vec<_>>().join(", ")
+        ),
+        TypeExpr::Tuple(items) => format!(
+            "({})",
+            items.iter().map(type_desc).collect::<Vec<_>>().join(", ")
+        ),
+        TypeExpr::Union(vs) => vs.iter().map(type_desc).collect::<Vec<_>>().join(" | "),
+    }
+}
+
+/// A type used as a call argument (`fnType(List(str))`) -> descriptor.
+fn expr_type_desc(e: &Expr) -> Option<String> {
+    match e {
+        Expr::Ident(n) => Some(n.clone()),
+        Expr::Tuple(items) => Some(format!(
+            "({})",
+            items.iter().filter_map(expr_type_desc).collect::<Vec<_>>().join(", ")
+        )),
+        Expr::Call { callee, args } => {
+            if let Expr::Ident(n) = callee.as_ref() {
+                let inner: Vec<String> = args.iter().filter_map(expr_type_desc).collect();
+                Some(format!("{}({})", n, inner.join(", ")))
+            } else {
+                None
+            }
+        }
+        Expr::Cast { ty, .. } => Some(type_desc(ty)),
+        _ => None,
     }
 }
 
@@ -2964,12 +3141,6 @@ pub fn compile(p: &Project, release: bool, out: &Path, target: &str) -> Result<(
             if let Item::TopDecl(decls) = item {
                 for d in decls {
                     if let Stmt::Decl { name, init, .. } = d {
-                        let literal = match init {
-                            Expr::Int(_) | Expr::Float(_) | Expr::Bool(_) | Expr::Null => true,
-                            Expr::Str(parts) => parts.iter().all(|p| matches!(p, StrPart::Lit(_))),
-                            _ => false,
-                        };
-                        if !literal { continue; }
                         let gv = format!("@zg_{m}_{name}");
                         g.globals.insert(format!("{m}.{name}"), gv.clone());
                         g.gdecls.push(format!("{gv} = global ptr null"));
