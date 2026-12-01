@@ -3256,6 +3256,31 @@ impl Vm {
                     })))),
                 }
             }
+            "shell.exec" => {
+                let argv: Vec<String> = match args.first() {
+                    Some(Value::List(l)) => l
+                        .lock()
+                        .unwrap()
+                        .iter()
+                        .map(|v| match v {
+                            Value::Str(s) => s.lock().unwrap().clone(),
+                            other => other.display(),
+                        })
+                        .collect(),
+                    _ => Vec::new(),
+                };
+                match run_shell_argv(&argv) {
+                    Ok(o) => Ok(Some(Value::Tuple(Arc::new(Mutex::new(vec![
+                        Value::str(o.stdout),
+                        Value::str(o.stderr),
+                        Value::Int(o.code as i128),
+                    ]))))),
+                    Err(e) => Ok(Some(Value::Err(Arc::new(ErrVal {
+                        msg: e,
+                        origin: "shell.exec".into(),
+                    })))),
+                }
+            }
             "math.abs" => Ok(args.first().map(|v| match v {
                 Value::Int(i) => Value::Int(i.abs()),
                 Value::BigInt(b) => Value::BigInt(std::sync::Arc::new(b.abs())),
@@ -3683,6 +3708,21 @@ pub(crate) fn run_shell(cmd: &str) -> Result<ShellOut, String> {
     let out = command
         .output()
         .map_err(|e| format!("shell.run failed: {e}"))?;
+    Ok(ShellOut {
+        stdout: String::from_utf8_lossy(&out.stdout).to_string(),
+        stderr: String::from_utf8_lossy(&out.stderr).to_string(),
+        code: out.status.code().unwrap_or(-1),
+    })
+}
+
+/// `shell.exec(argv)` — argv is already tokenized: always a direct exec,
+/// never the /bin/sh fallback (§20 call flattening, taken literally).
+pub(crate) fn run_shell_argv(argv: &[String]) -> Result<ShellOut, String> {
+    let (prog, args) = argv.split_first().ok_or("shell.exec: empty argv")?;
+    let out = std::process::Command::new(prog)
+        .args(args)
+        .output()
+        .map_err(|e| format!("shell.exec failed: {e}"))?;
     Ok(ShellOut {
         stdout: String::from_utf8_lossy(&out.stdout).to_string(),
         stderr: String::from_utf8_lossy(&out.stderr).to_string(),

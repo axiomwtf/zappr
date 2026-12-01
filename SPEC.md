@@ -311,6 +311,7 @@ Flat, verb-first:
 | `args.opts(defaults?)` | parsed options as a map, overlaid on `defaults` (§9.5) |
 | `args.positional()` | non-option arguments, in order |
 | `shell.run(cmd)` | run `cmd`, returns `(stdout, stderr, exitCode)` — stdout is exact bytes, stderr is text, exit code is an `int` (`-1` if killed by a signal). A nonzero exit is data, not an `Err`; only a failed spawn is `Err` (§20) |
+| `shell.exec(argv)` | run an already-tokenized `List(str)` argv — always a direct exec, never a shell; same `(stdout, stderr, exitCode)` result as `shell.run` |
 | `file.read(path)` | read a file, returns its contents as `str` (lossy UTF-8) or `Err` on failure. `Err` values expose `.msg` and `.origin` |
 | `file.write(path, contents)` | write `contents` to `path`, creating or truncating it; `Nothing` on success, `Err` on failure |
 | `file.append(path, contents)` | append `contents` to `path`, creating it if missing; `Nothing` on success, `Err` on failure |

@@ -1103,7 +1103,8 @@ grow:
   %ncap2 = select i1 %full, i64 %ncap, i64 %cap
   %ncap3 = icmp sge i64 %ncap2, 1
   %ncap4 = select i1 %ncap3, i64 %ncap2, i64 4
-  %newdata = call ptr @malloc(i64 %ncap4)
+  %growsz = mul i64 %ncap4, 8
+  %newdata = call ptr @malloc(i64 %growsz)
   %dp = getelementptr {i64, i64, ptr}, ptr %hdr, i64 0, i32 2
   %da = load ptr, ptr %dp
   %copysz = mul i64 %n, 8
@@ -2532,19 +2533,23 @@ impl Gen {
                         .cloned()
                         .ok_or_else(|| format!("LLVM backend: undefined variable '{target}'"))?,
                 };
-                let old = self.tmp();
-                self.line(&format!("{old} = load ptr, ptr {r}"));
                 match op {
                     ReassignOp::Set => {
                         let v = value.as_ref()
                             .ok_or_else(|| "LLVM backend: reassignment needs a value".to_string())?;
+                        // eval RHS first: it may mutate this same slot (e.g. a call
+                        // that assigns the global), so `old` must be loaded after.
                         let nv = self.expr(v)?;
+                        let old = self.tmp();
+                        self.line(&format!("{old} = load ptr, ptr {r}"));
                         self.line(&format!("call void @zap_release(ptr {old})"));
                         self.line(&format!("store ptr {nv}, ptr {r}"));
                     }
                     ReassignOp::Inc | ReassignOp::Dec => {
                         let unit: Expr = match value { Some(x) => x.clone(), None => Expr::Int(1) };
                         let u = self.expr(&unit)?;
+                        let old = self.tmp();
+                        self.line(&format!("{old} = load ptr, ptr {r}"));
                         let f = if *op == ReassignOp::Inc { "zap_add" } else { "zap_sub" };
                         let nv = self.tmp();
                         self.line(&format!("{nv} = call ptr @{f}(ptr {old}, ptr {u})"));
@@ -2842,6 +2847,10 @@ impl Gen {
         self.out.push_str(&format!("define {ret} @{sym}({}) {{\n", psig.join(", ")));
         self.out.push_str("entry:\n");
         self.allocas.push("  %retval = alloca ptr, align 8\n".to_string());
+        // fallthrough (no explicit return) must yield a valid box, not
+        // uninitialized stack garbage
+        self.allocas
+            .push("  store ptr @zap_nothing, ptr %retval\n".to_string());
         self.push_scope();
         let mut has_args_param = false;
         for (i, p) in params.iter().enumerate() {
@@ -2925,7 +2934,7 @@ const BUILTIN_FULL: &[&str] = &[
     "json.parse", "json.stringify",
     "math.abs", "math.ceil", "math.floor", "math.max", "math.min", "math.sqrt",
     "nav.go",
-    "shell.run",
+    "shell.exec", "shell.run",
 ];
 
 /// TypeExpr -> canonical descriptor string for fnType/cast matching.

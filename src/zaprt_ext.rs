@@ -49,6 +49,281 @@ unsafe extern "C" {
     fn memcpy(d: *mut c_void, s: *const c_void, n: usize) -> *mut c_void;
 }
 
+/* ---- debug malloc interposition (linked with -Wl,--wrap=*) ----
+ * ZAP_WATCH=1 at runtime enables a lock-free live-pointer table; any
+ * free/realloc of a pointer that was never malloc'd (or was already
+ * freed) prints a backtrace and aborts. */
+
+use std::sync::atomic::{AtomicUsize, Ordering};
+
+const TRACK_BITS: usize = 22;
+const TRACK_SIZE: usize = 1 << TRACK_BITS;
+const TRACK_MASK: usize = TRACK_SIZE - 1;
+static TRACK: [AtomicUsize; TRACK_SIZE] = {
+    const Z: AtomicUsize = AtomicUsize::new(0);
+    [Z; TRACK_SIZE]
+};
+
+#[inline]
+fn track_slot(p: usize) -> usize {
+    // fibonacci hashing on the pointer
+    (p.wrapping_mul(0x9E3779B97F4A7C15) >> (64 - TRACK_BITS)) & TRACK_MASK
+}
+
+// tag in low bits of the tracked value: ptr is 16-aligned so bits 0-3 are
+// free. 1 = libc allocation, 3 = guard-paged allocation.
+const TRACK_EMPTY: usize = 0;
+const TRACK_TOMB: usize = 2;
+const TAG_LIBC: usize = 1;
+const TAG_GUARD: usize = 3;
+
+#[derive(Clone, Copy, PartialEq)]
+enum Watch { Off, Track, Guard }
+
+fn watch_mode() -> Watch {
+    static STATE: AtomicUsize = AtomicUsize::new(0);
+    // tri-state: 0 unknown, 1 off, 2 track, 3 guard — getenv does not
+    // allocate, so this is safe inside __wrap_malloc
+    match STATE.load(Ordering::Relaxed) {
+        1 => Watch::Off,
+        2 => Watch::Track,
+        3 => Watch::Guard,
+        _ => {
+            let m = unsafe {
+                unsafe extern "C" { fn getenv(n: *const c_char) -> *mut c_char; }
+                let p = getenv(c"ZAP_WATCH".as_ptr());
+                if p.is_null() { 1 } else {
+                    let s = std::ffi::CStr::from_ptr(p).to_bytes();
+                    if s == b"2" || s.eq_ignore_ascii_case(b"guard") { 3 } else { 2 }
+                }
+            };
+            STATE.store(m, Ordering::Relaxed);
+            match m { 2 => Watch::Track, 3 => Watch::Guard, _ => Watch::Off }
+        }
+    }
+}
+
+/// Returns the tag if `p` is live-tracked, else None.
+fn track_lookup(p: *mut c_void) -> Option<usize> {
+    if p.is_null() { return None; }
+    let base = p as usize & !0xFusize;
+    let mut i = track_slot(p as usize);
+    for _ in 0..TRACK_SIZE {
+        let cur = TRACK[i].load(Ordering::Acquire);
+        if cur == TRACK_EMPTY { return None; }
+        if cur & !0xFusize == base && cur & 0xF != TRACK_TOMB {
+            return Some(cur & 0xF);
+        }
+        i = (i + 1) & TRACK_MASK;
+    }
+    None
+}
+
+fn track_insert_key(key: usize) {
+    // hash the base pointer so lookup/remove (which only know the ptr)
+    // probe the same slot regardless of the tag bits
+    let mut i = track_slot(key & !0xFusize);
+    let mut tomb = usize::MAX;
+    for _ in 0..TRACK_SIZE {
+        let cur = TRACK[i].load(Ordering::Acquire);
+        if cur == key { return; }
+        if cur == TRACK_EMPTY {
+            let at = if tomb != usize::MAX { tomb } else { i };
+            let want = if at == i { TRACK_EMPTY } else { TRACK_TOMB };
+            if TRACK[at].compare_exchange(want, key, Ordering::AcqRel, Ordering::Acquire).is_ok() {
+                return;
+            }
+            i = track_slot(key & !0xFusize);
+            tomb = usize::MAX;
+            continue;
+        }
+        if cur == TRACK_TOMB && tomb == usize::MAX { tomb = i; }
+        i = (i + 1) & TRACK_MASK;
+    }
+}
+
+fn track_remove(p: *mut c_void) -> bool {
+    let base = p as usize & !0xFusize;
+    let mut i = track_slot(p as usize);
+    for _ in 0..TRACK_SIZE {
+        let cur = TRACK[i].load(Ordering::Acquire);
+        if cur == TRACK_EMPTY { return false; }
+        if cur & !0xFusize == base && cur & 0xF != TRACK_TOMB {
+            return TRACK[i]
+                .compare_exchange(cur, TRACK_TOMB, Ordering::AcqRel, Ordering::Acquire)
+                .is_ok();
+        }
+        i = (i + 1) & TRACK_MASK;
+    }
+    false
+}
+
+fn bad_free(what: &str, p: *mut c_void) -> ! {
+    eprintln!("ZAPRT-WATCH: {what} of untracked pointer {p:p}");
+    eprintln!("{:?}", std::backtrace::Backtrace::force_capture());
+    std::process::abort();
+}
+
+/* ---- guard-paged allocation: payload ends exactly at a PROT_NONE page,
+ * so any overflow write faults at the offending instruction ---- */
+
+unsafe extern "C" {
+    fn mmap(a: *mut c_void, n: usize, prot: i32, flags: i32, fd: i32, off: i64) -> *mut c_void;
+    fn munmap(a: *mut c_void, n: usize) -> i32;
+    fn __libc_malloc(n: usize) -> *mut c_void;
+    fn __libc_free(p: *mut c_void);
+    fn __libc_realloc(p: *mut c_void, n: usize) -> *mut c_void;
+    fn __libc_calloc(n: usize, s: usize) -> *mut c_void;
+}
+
+const PROT_RW: i32 = 3;
+const MAP_PRIV_ANON: i32 = 0x22;
+const PAGE: usize = 4096;
+
+/// Header before a guard allocation's payload: {req, base, total}.
+/// 32 bytes keeps the payload 16-byte aligned.
+#[repr(C)]
+struct GuardHdr {
+    req: usize,
+    base: usize,
+    total: usize,
+    _pad: usize,
+}
+
+const GHDR: usize = 32;
+
+unsafe fn galloc(size: usize) -> *mut c_void {
+    unsafe {
+        let size16 = (size.max(1) + 15) & !15;
+        let payload = size16 + GHDR;
+        let usable = (payload + PAGE - 1) & !(PAGE - 1);
+        let total = usable + PAGE; // trailing guard page
+        let base = mmap(std::ptr::null_mut(), total, PROT_RW, MAP_PRIV_ANON, -1, 0);
+        if base as isize == -1 { return __libc_malloc(size); }
+        unsafe extern "C" { fn mprotect(a: *mut c_void, n: usize, prot: i32) -> i32; }
+        mprotect(base.add(usable) as *mut c_void, PAGE, 0);
+        let hdr = base.add(usable - payload) as *mut GuardHdr;
+        (*hdr).req = size;
+        (*hdr).base = base as usize;
+        (*hdr).total = total;
+        (hdr as *mut u8).add(GHDR) as *mut c_void
+    }
+}
+
+unsafe fn gfree(p: *mut c_void) {
+    unsafe {
+        let hdr = (p as *mut u8).sub(GHDR) as *mut GuardHdr;
+        munmap((*hdr).base as *mut c_void, (*hdr).total);
+    }
+}
+
+#[inline]
+fn do_alloc(size: usize, mode: Watch) -> *mut c_void {
+    unsafe {
+        match mode {
+            Watch::Guard => {
+                let p = galloc(size);
+                track_insert_key(p as usize | TAG_GUARD);
+                p
+            }
+            _ => {
+                let p = __libc_malloc(size);
+                if mode == Watch::Track { track_insert_key(p as usize | TAG_LIBC); }
+                p
+            }
+        }
+    }
+}
+
+#[inline]
+fn do_calloc(n: usize, s: usize, mode: Watch) -> *mut c_void {
+    unsafe {
+        if mode == Watch::Guard {
+            let p = galloc(n.saturating_mul(s));
+            if !p.is_null() { std::ptr::write_bytes(p, 0, n.saturating_mul(s)); }
+            track_insert_key(p as usize | TAG_GUARD);
+            return p;
+        }
+        let p = __libc_calloc(n, s);
+        if mode == Watch::Track { track_insert_key(p as usize | TAG_LIBC); }
+        p
+    }
+}
+
+#[inline]
+fn do_realloc(p: *mut c_void, n: usize, mode: Watch) -> *mut c_void {
+    unsafe {
+        if p.is_null() { return do_alloc(n, mode); }
+        if mode == Watch::Off { return __libc_realloc(p, n); }
+        match track_lookup(p) {
+            Some(TAG_GUARD) => {
+                let old = (*((p as *mut u8).sub(GHDR) as *mut GuardHdr)).req;
+                let q = do_alloc(n, mode);
+                if !q.is_null() {
+                    memcpy(q, p, old.min(n));
+                    gfree(p);
+                    track_remove(p);
+                }
+                q
+            }
+            Some(_) => {
+                track_remove(p);
+                let q = __libc_realloc(p, n);
+                if mode == Watch::Track && !q.is_null() {
+                    track_insert_key(q as usize | TAG_LIBC);
+                }
+                q
+            }
+            None => __libc_realloc(p, n),
+        }
+    }
+}
+
+#[inline]
+fn do_free(p: *mut c_void, mode: Watch) {
+    unsafe {
+        if p.is_null() { return; }
+        match mode {
+            Watch::Off => __libc_free(p),
+            Watch::Track => {
+                if track_lookup(p).is_some() {
+                    track_remove(p);
+                    __libc_free(p);
+                } else {
+                    bad_free("free", p);
+                }
+            }
+            Watch::Guard => match track_lookup(p) {
+                Some(TAG_GUARD) => {
+                    track_remove(p);
+                    gfree(p);
+                }
+                _ => __libc_free(p), // foreign (aligned_alloc etc.)
+            },
+        }
+    }
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __wrap_malloc(n: usize) -> *mut c_void {
+    do_alloc(n, watch_mode())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __wrap_calloc(n: usize, s: usize) -> *mut c_void {
+    do_calloc(n, s, watch_mode())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __wrap_realloc(p: *mut c_void, n: usize) -> *mut c_void {
+    do_realloc(p, n, watch_mode())
+}
+
+#[unsafe(no_mangle)]
+pub unsafe extern "C" fn __wrap_free(p: *mut c_void) {
+    do_free(p, watch_mode())
+}
+
 static X_NOTHING: XBox = XBox { rc: -1, tag: T_NOTHING, a: 0, b: 0 };
 static X_TRUE: XBox = XBox { rc: -1, tag: T_BOOL, a: 1, b: 0 };
 static X_FALSE: XBox = XBox { rc: -1, tag: T_BOOL, a: 0, b: 0 };
@@ -1965,6 +2240,27 @@ pub unsafe extern "C" fn zaprt_call(
                     Err(e) => xerr(e, "shell.run"),
                 }
             }
+            "shell.exec" => {
+                // argv is already tokenized — always a direct exec, never /bin/sh
+                let mut argv: Vec<String> = Vec::new();
+                let lb = arg(0);
+                if !lb.is_null() && (*lb).tag == T_LIST {
+                    let n = list_len(lb);
+                    for i in 0..n {
+                        let el = list_get(lb, i);
+                        argv.push(s_decode(el));
+                        release(el);
+                    }
+                }
+                match run_shell_argv(&argv) {
+                    Ok(o) => tuple_of(vec![
+                        bx_str_s(&o.0),
+                        bx_str_s(&o.1),
+                        bx_i64(o.2 as i64),
+                    ]),
+                    Err(e) => xerr(e, "shell.exec"),
+                }
+            }
             _ => bx_err(&format!("unknown builtin `{full}`"), "builtin"),
         }
     }
@@ -2179,6 +2475,19 @@ unsafe fn json_stringify_box(v: *const XBox) -> String {
 }
 
 /* ---- shell.run (port of interp run_shell: direct exec, no /bin/sh) ---- */
+
+fn run_shell_argv(argv: &[String]) -> Result<(String, String, i32), String> {
+    let (prog, args) = argv.split_first().ok_or("shell.exec: empty argv")?;
+    let out = std::process::Command::new(prog)
+        .args(args)
+        .output()
+        .map_err(|e| format!("shell.exec failed: {e}"))?;
+    Ok((
+        String::from_utf8_lossy(&out.stdout).to_string(),
+        String::from_utf8_lossy(&out.stderr).to_string(),
+        out.status.code().unwrap_or(-1),
+    ))
+}
 
 fn run_shell(cmd: &str) -> Result<(String, String, i32), String> {
     const META: &[char] = &[

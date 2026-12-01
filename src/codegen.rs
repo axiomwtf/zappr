@@ -148,12 +148,21 @@ pub fn link_artifact(obj: &std::path::Path, out: &std::path::Path, target: &str)
     if matches!(target, "windows" | "windows-x86_64") {
         link_windows(obj, &rt, out)
     } else {
-        let status = std::process::Command::new("clang")
-            .arg(obj)
+        let mut cmd = std::process::Command::new("clang");
+        cmd.arg(obj)
             .arg(&rt)
             .arg("-o").arg(out)
-            .args(["-lm", "-lpthread", "-ldl"])
-            .output()
+            .args(["-lm", "-lpthread", "-ldl"]);
+        // ZAP_WATCH=1 links the zaprt_ext malloc interposers for heap debugging
+        if std::env::var("ZAP_WATCH").is_ok() {
+            cmd.args([
+                "-Wl,--wrap=malloc",
+                "-Wl,--wrap=free",
+                "-Wl,--wrap=realloc",
+                "-Wl,--wrap=calloc",
+            ]);
+        }
+        let status = cmd.output()
             .map_err(|e| format!("LLVM backend: cannot run clang linker: {e}"))?;
         if !status.status.success() {
             return Err(format!(
