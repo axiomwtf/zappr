@@ -1,7 +1,3 @@
-<p align="center">
-  <img src="./zappr.svg" alt="zappr" width="320">
-</p>
-
 # zappr
 
 **One language. One tool. One artifact per platform.**
