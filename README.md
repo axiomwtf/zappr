@@ -298,10 +298,6 @@ zap verify <artifact>     # check an artifact's Ed25519 signature
 zap copyright headers     # stamp license headers, on explicit intent only
 ```
 
-### Build outputs
-
-- **linux / windows:** one static executable per platform: the zap host binary with the project tree packed into a `ZAPP` footer archive, self-extracting and running `main` in-process. License headers ride inside the binary as a comment section.
-
 ### zap fmt — the janitor
 
 `zap fmt` is a formatter, organizer and splitter with explicit consent (`y/n/a`: yes to this one, no, or all remaining):
